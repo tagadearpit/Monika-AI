@@ -365,7 +365,7 @@ app.use((req, res, next) => {
     return next();
 });
 
-const createLimiter = (auditAction, options) => rateLimit({
+const createLimiterOptions = (auditAction, options) => ({
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     handler(req, res, _next, limiterOptions) {
@@ -387,53 +387,53 @@ const createLimiter = (auditAction, options) => rateLimit({
     ...options
 });
 
-const askLimiter = createLimiter('rate_limit.ask', {
+const askLimiter = rateLimit(createLimiterOptions('rate_limit.ask', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.ASK_RATE_LIMIT, 100),
     message: { error: 'Rate limit exceeded.', code: 'RATE_LIMITED' }
-});
-const authLimiter = createLimiter('rate_limit.auth', {
+}));
+const authLimiter = rateLimit(createLimiterOptions('rate_limit.auth', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.AUTH_RATE_LIMIT, 20),
     message: { error: 'Too many authentication attempts.', code: 'AUTH_RATE_LIMITED' }
-});
-const refreshLimiter = createLimiter('rate_limit.refresh', {
+}));
+const refreshLimiter = rateLimit(createLimiterOptions('rate_limit.refresh', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.REFRESH_RATE_LIMIT, 60),
     message: { error: 'Too many session refresh requests.', code: 'REFRESH_RATE_LIMITED' }
-});
-const emailLimiter = createLimiter('rate_limit.otp', {
+}));
+const emailLimiter = rateLimit(createLimiterOptions('rate_limit.otp', {
     windowMs: 60 * 60 * 1000,
     limit: 5,
     message: { error: 'OTP request limit exceeded for this network.', code: 'OTP_RATE_LIMITED' }
-});
-const adminLimiter = createLimiter('rate_limit.admin', {
+}));
+const adminLimiter = rateLimit(createLimiterOptions('rate_limit.admin', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.ADMIN_RATE_LIMIT, 300),
     message: { error: 'Admin request rate limit exceeded.', code: 'ADMIN_RATE_LIMITED' }
-});
-const pushSubscribeLimiter = createLimiter('rate_limit.push_subscribe', {
+}));
+const pushSubscribeLimiter = rateLimit(createLimiterOptions('rate_limit.push_subscribe', {
     windowMs: 15 * 60 * 1000,
     limit: 5,
     message: { error: 'Too many push subscription attempts. Try again later.', code: 'RATE_LIMITED' },
     keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
-});
-const healthLimiter = createLimiter(null, {
+}));
+const healthLimiter = rateLimit(createLimiterOptions(null, {
     windowMs: 60 * 1000,
     limit: 120,
     message: { error: 'Too many health check requests.', code: 'RATE_LIMITED' }
-});
-const ttsIpLimiter = createLimiter('rate_limit.tts_ip', {
+}));
+const ttsIpLimiter = rateLimit(createLimiterOptions('rate_limit.tts_ip', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.TTS_RATE_LIMIT, 30) * 2,
     message: { error: 'Too many text-to-speech requests from this IP. Please try again later.', code: 'RATE_LIMITED' }
-});
-const ttsLimiter = createLimiter('rate_limit.tts', {
+}));
+const ttsLimiter = rateLimit(createLimiterOptions('rate_limit.tts', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.TTS_RATE_LIMIT, 30),
     message: { error: 'Too many text-to-speech requests. Please try again later.', code: 'RATE_LIMITED' },
     keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
-});
+}));
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const phoneRegex = /^\+[1-9]\d{7,14}$/;
@@ -2090,7 +2090,7 @@ app.post('/api/messages/:id/feedback', verifyTrustedOrigin, authenticateToken, v
     return res.json(message.feedback);
 });
 
-app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, largeJsonParser, validateBody(validators.ask), async (req, res) => {
+app.post('/api/ask/stream', verifyTrustedOrigin, askLimiter, authenticateToken, largeJsonParser, validateBody(validators.ask), async (req, res) => {
     let disconnected = false;
     res.on('close', () => {
         if (!res.writableEnded) disconnected = true;
@@ -2182,7 +2182,7 @@ app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, 
     }
 });
 
-app.post('/ask', verifyTrustedOrigin, authenticateToken, askLimiter, largeJsonParser, validateBody(validators.ask), async (req, res) => {
+app.post('/ask', verifyTrustedOrigin, askLimiter, authenticateToken, largeJsonParser, validateBody(validators.ask), async (req, res) => {
     const startedAt = Date.now();
     let context = null;
     let hasOutput = false;
@@ -2550,11 +2550,11 @@ app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req,
     }
 });
 
-const adminLoginLimiter = createLimiter('rate_limit.admin_login', {
+const adminLoginLimiter = rateLimit(createLimiterOptions('rate_limit.admin_login', {
     windowMs: 15 * 60 * 1000,
     limit: 8,
     message: { error: 'Too many admin login attempts. Try again later.', code: 'RATE_LIMITED' }
-});
+}));
 
 const ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const ADMIN_LOGIN_MAX_FAILURES = 5;
