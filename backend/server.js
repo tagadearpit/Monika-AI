@@ -2524,7 +2524,7 @@ app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req,
         try {
             await dbSession.withTransaction(() => performDelete(dbSession));
         } catch (error) {
-            if (!/Transaction numbers are only allowed|replica set|Transaction support/i.test(error.message)) throw error;
+            if (!/Transaction numbers are only allowed|replica set|Transaction support|retryable writes/i.test(error.message)) throw error;
             log('warn', 'account_delete_transaction_unavailable', { requestId: req.requestId });
             await performDelete();
         }

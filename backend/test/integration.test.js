@@ -9,6 +9,8 @@ process.env.ADMIN_EMAILS = 'admin@example.com';
 process.env.FAKE_AI_RESPONSES = 'true';
 process.env.MAX_DAILY_MESSAGES = '1000';
 process.env.MONGO_URI = 'mongodb://127.0.0.1:27017/monika-test';
+process.env.SMTP_USER = process.env.SMTP_USER || 'test-smtp-user';
+process.env.SMTP_PASS = process.env.SMTP_PASS || 'test-smtp-pass';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -18,6 +20,10 @@ const request = require('supertest');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const { app } = require('../server');
 const {
+    Otp,
+    OtpRateLimit,
+    QuotaUsage,
+    UsageDaily,
     User,
     Session,
     Conversation,
@@ -26,7 +32,7 @@ const {
     Reminder,
     AuditEvent
 } = require('../models');
-const { maskIdentifier } = require('../utils');
+const { maskIdentifier, hmacSha256, dateKeyForTimeZone } = require('../utils');
 
 const enabled = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 
@@ -244,5 +250,242 @@ test('admin people returns recent users with masked identifiers only', async () 
     assert.equal(phoneUser.lastAction, 'message.reported');
     assert.equal(JSON.stringify(response.body).includes(userId), false);
     assert.equal(JSON.stringify(response.body).includes(phoneId), false);
+});
+
+test('real DB parallel OTP send/verify limits enforce per-email caps across distinct IPs and survive duplicate-key race', async () => {
+    await Promise.all([Otp.init(), OtpRateLimit.init()]);
+    assert.equal(Otp.schema.path('plainCode'), undefined);
+
+    const rateIndexes = await OtpRateLimit.collection.indexes();
+    assert.ok(rateIndexes.some((idx) => idx.key?.key === 1 && idx.unique === true), 'OtpRateLimit must have unique key index');
+    assert.ok(rateIndexes.some((idx) => idx.key?.expiresAt === 1 && idx.expireAfterSeconds === 0), 'OtpRateLimit must have TTL expiresAt index');
+
+    const sentCodes = [];
+    const mailModule = require('nodemailer/lib/mailer');
+    const origSendMail = mailModule.prototype.sendMail;
+    const origFindOneAndUpdate = OtpRateLimit.findOneAndUpdate.bind(OtpRateLimit);
+    let injectedOtpDupKey = false;
+
+    mailModule.prototype.sendMail = async (opts) => {
+        const match = String(opts.text || '').match(/\b(\d{6})\b/);
+        if (match) sentCodes.push(match[1]);
+        return { messageId: 'integration-stub-id' };
+    };
+
+    // Exercise genuine MongoDB E11000 duplicate-key recovery in consumeOtpRateLimit
+    OtpRateLimit.findOneAndUpdate = async (filter, update, options) => {
+        if (!injectedOtpDupKey && options?.upsert) {
+            injectedOtpDupKey = true;
+            await OtpRateLimit.collection.insertOne({
+                key: filter.key,
+                count: 0,
+                expiresAt: update.$setOnInsert?.expiresAt || new Date(Date.now() + 60 * 60 * 1000)
+            });
+            // Duplicate insert against real MongoDB unique index throws authentic MongoServerError E11000
+            await OtpRateLimit.collection.insertOne({
+                key: filter.key,
+                count: 0,
+                expiresAt: new Date(Date.now() + 60 * 60 * 1000)
+            });
+        }
+        return origFindOneAndUpdate(filter, update, options);
+    };
+
+    try {
+        const sendBurst = await Promise.all(
+            Array.from({ length: 8 }, (_, i) => agent
+                .post('/api/auth/send-otp')
+                .set('Origin', 'http://localhost:10000')
+                .set('X-CSRF-Token', csrfToken)
+                .set('X-Forwarded-For', `198.51.100.${110 + i}`)
+                .send({ email: i % 2 === 0 ? 'DbRace@Example.com' : 'dbrace@example.com' }))
+        );
+        const sendOk = sendBurst.filter((r) => r.status === 200);
+        const sendLimited = sendBurst.filter((r) => r.status === 429);
+        assert.equal(injectedOtpDupKey, true, 'Must exercise real MongoDB E11000 recovery path');
+        assert.equal(sendOk.length, 5, 'At most 5 OTP sends allowed per hour per normalized email');
+        assert.equal(sendLimited.length, 3, 'Excess parallel OTP sends must return 429');
+        assert.ok(sendLimited.every((r) => r.body.code === 'OTP_SEND_RATE_LIMITED'));
+        assert.equal(sentCodes.length, 5);
+
+        const storedOtp = await Otp.findOne({ email: 'dbrace@example.com' }).lean();
+        assert.ok(storedOtp);
+        assert.equal(storedOtp.plainCode, undefined);
+        assert.match(storedOtp.code, /^[a-f0-9]{64}$/);
+        const sendKey = `send:${hmacSha256(process.env.OTP_SECRET, 'dbrace@example.com')}`;
+        const sendLimitDoc = await OtpRateLimit.findOne({ key: sendKey }).lean();
+        assert.equal(sendLimitDoc?.count, 8);
+
+        // Verify limit persists across OTP resends & distinct IPs
+        await agent
+            .post('/api/auth/send-otp')
+            .set('Origin', 'http://localhost:10000')
+            .set('X-CSRF-Token', csrfToken)
+            .set('X-Forwarded-For', '198.51.100.130')
+            .send({ email: 'dbverify@example.com' })
+            .expect(200);
+        const code1 = sentCodes[sentCodes.length - 1];
+        const wrong1 = code1 === '000000' ? '111111' : '000000';
+
+        for (let i = 0; i < 4; i++) {
+            await agent
+                .post('/api/auth/verify-otp')
+                .set('Origin', 'http://localhost:10000')
+                .set('X-CSRF-Token', csrfToken)
+                .set('X-Forwarded-For', `198.51.100.${131 + i}`)
+                .send({ email: 'dbverify@example.com', code: wrong1 })
+                .expect(400);
+        }
+
+        // Resend code: Otp.attempts resets to 0, but OtpRateLimit verify count stays 4
+        await agent
+            .post('/api/auth/send-otp')
+            .set('Origin', 'http://localhost:10000')
+            .set('X-CSRF-Token', csrfToken)
+            .set('X-Forwarded-For', '198.51.100.135')
+            .send({ email: 'dbverify@example.com' })
+            .expect(200);
+        const code2 = sentCodes[sentCodes.length - 1];
+        const wrong2 = code2 === '000000' ? '111111' : '000000';
+
+        const verifyKey = `verify:${hmacSha256(process.env.OTP_SECRET, 'dbverify@example.com')}`;
+        assert.equal((await OtpRateLimit.findOne({ key: verifyKey }).lean())?.count, 4);
+
+        const verifyBurst = await Promise.all(
+            Array.from({ length: 8 }, (_, i) => agent
+                .post('/api/auth/verify-otp')
+                .set('Origin', 'http://localhost:10000')
+                .set('X-CSRF-Token', csrfToken)
+                .set('X-Forwarded-For', `198.51.100.${140 + i}`)
+                .send({ email: 'dbverify@example.com', code: wrong2 }))
+        );
+        const verify400 = verifyBurst.filter((r) => r.status === 400);
+        const verify429 = verifyBurst.filter((r) => r.status === 429);
+        assert.equal(verify400.length, 6);
+        assert.equal(verify429.length, 2);
+        assert.ok(verify429.every((r) => r.body.code === 'OTP_VERIFY_RATE_LIMITED'));
+
+        const validBlocked = await agent
+            .post('/api/auth/verify-otp')
+            .set('Origin', 'http://localhost:10000')
+            .set('X-CSRF-Token', csrfToken)
+            .set('X-Forwarded-For', '198.51.100.149')
+            .send({ email: 'dbverify@example.com', code: code2 })
+            .expect(429);
+        assert.equal(validBlocked.body.code, 'OTP_VERIFY_RATE_LIMITED');
+        assert.equal((await OtpRateLimit.findOne({ key: verifyKey }).lean())?.count, 13);
+    } finally {
+        mailModule.prototype.sendMail = origSendMail;
+        OtpRateLimit.findOneAndUpdate = origFindOneAndUpdate;
+    }
+});
+
+test('real DB QuotaUsage enforces atomic parallel limits, handles duplicate-key upsert race, and persists across account deletion', async () => {
+    await QuotaUsage.init();
+    const quotaIndexes = await QuotaUsage.collection.indexes();
+    assert.ok(
+        quotaIndexes.some((idx) => idx.key?.userKey === 1 && idx.key?.dateKey === 1 && idx.unique === true),
+        'QuotaUsage must have compound unique userKey+dateKey index'
+    );
+    assert.ok(
+        quotaIndexes.some((idx) => idx.key?.expiresAt === 1 && idx.expireAfterSeconds === 0),
+        'QuotaUsage must have TTL expiresAt index'
+    );
+
+    const quotaEmail = 'quota-db-race@example.com';
+    const quotaSession = await Session.create({
+        userId: quotaEmail,
+        tokenHash: 'b'.repeat(64),
+        deviceName: 'Quota test',
+        browser: 'Node',
+        operatingSystem: 'Test',
+        createdAt: new Date(),
+        lastSeenAt: new Date(),
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+    });
+    await User.create({ sessionId: quotaEmail });
+    const conv = await Conversation.create({ userId: quotaEmail, title: 'DB Quota Race' });
+    const quotaToken = jwt.sign(
+        { sub: quotaEmail, sid: String(quotaSession._id), type: 'access' },
+        process.env.JWT_SECRET,
+        { algorithm: 'HS256', expiresIn: 900, issuer: 'monika-ai', audience: 'monika-web' }
+    );
+    const quotaHeaders = () => ({
+        Authorization: `Bearer ${quotaToken}`,
+        'X-CSRF-Token': csrfToken,
+        Origin: 'http://localhost:10000'
+    });
+
+    const origMaxMsgs = process.env.MAX_DAILY_MESSAGES;
+    const origQuotaUpdateOne = QuotaUsage.updateOne.bind(QuotaUsage);
+    let injectedQuotaDupKey = false;
+    process.env.MAX_DAILY_MESSAGES = '3';
+
+    // Exercise genuine MongoDB E11000 duplicate-key recovery in ensureQuotaRecord
+    QuotaUsage.updateOne = async (filter, update, options) => {
+        if (!injectedQuotaDupKey && options?.upsert) {
+            injectedQuotaDupKey = true;
+            await origQuotaUpdateOne(filter, update, options);
+            await QuotaUsage.collection.insertOne({ userKey: filter.userKey, dateKey: filter.dateKey });
+        }
+        return origQuotaUpdateOne(filter, update, options);
+    };
+
+    try {
+        const zones = ['Pacific/Kiritimati', 'Etc/GMT+12', 'America/New_York', 'Pacific/Kiritimati', 'Etc/GMT+12', 'Asia/Kolkata'];
+        const results = await Promise.all(
+            zones.map((tz, idx) => agent
+                .post('/ask')
+                .set(quotaHeaders())
+                .send({ conversationId: String(conv._id), question: `DB parallel ${idx}`, timeZone: tz, attachments: [] }))
+        );
+        const okCount = results.filter((r) => r.status === 200).length;
+        const limitCount = results.filter((r) => r.status === 429 && r.body.code === 'DAILY_MESSAGE_LIMIT').length;
+        assert.equal(injectedQuotaDupKey, true, 'Must exercise real MongoDB E11000 recovery on QuotaUsage');
+        assert.equal(okCount, 3);
+        assert.equal(limitCount, 3);
+
+        const expectedDateKey = dateKeyForTimeZone(process.env.DEFAULT_TIME_ZONE || 'Asia/Kolkata');
+        const expectedUserKey = hmacSha256(process.env.JWT_SECRET, quotaEmail);
+        const quotaDoc = await QuotaUsage.findOne({ userKey: expectedUserKey, dateKey: expectedDateKey }).lean();
+        const usageDoc = await UsageDaily.findOne({ userId: quotaEmail, dateKey: expectedDateKey }).lean();
+        assert.equal(quotaDoc?.messageCount, 3);
+        assert.equal(usageDoc?.messageCount, 3);
+
+        // Delete account and verify QuotaUsage survives in MongoDB
+        await agent.post('/api/user/delete').set(quotaHeaders()).expect(200);
+        assert.equal(await User.findOne({ sessionId: quotaEmail }).lean(), null);
+        assert.equal(await UsageDaily.findOne({ userId: quotaEmail, dateKey: expectedDateKey }).lean(), null);
+        const persistedQuota = await QuotaUsage.findOne({ userKey: expectedUserKey, dateKey: expectedDateKey }).lean();
+        assert.equal(persistedQuota?.messageCount, 3);
+
+        // Re-sign in with new session and confirm daily limit still blocks
+        const rebornSession = await Session.create({
+            userId: quotaEmail,
+            tokenHash: 'c'.repeat(64),
+            deviceName: 'Reborn',
+            browser: 'Node',
+            operatingSystem: 'Test',
+            createdAt: new Date(),
+            lastSeenAt: new Date(),
+            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+        });
+        await User.create({ sessionId: quotaEmail });
+        const rebornToken = jwt.sign(
+            { sub: quotaEmail, sid: String(rebornSession._id), type: 'access' },
+            process.env.JWT_SECRET,
+            { algorithm: 'HS256', expiresIn: 900, issuer: 'monika-ai', audience: 'monika-web' }
+        );
+        const blockedReborn = await agent
+            .post('/ask')
+            .set({ Authorization: `Bearer ${rebornToken}`, 'X-CSRF-Token': csrfToken, Origin: 'http://localhost:10000' })
+            .send({ question: 'After delete & re-login', attachments: [] })
+            .expect(429);
+        assert.equal(blockedReborn.body.code, 'DAILY_MESSAGE_LIMIT');
+    } finally {
+        QuotaUsage.updateOne = origQuotaUpdateOne;
+        if (origMaxMsgs === undefined) delete process.env.MAX_DAILY_MESSAGES;
+        else process.env.MAX_DAILY_MESSAGES = origMaxMsgs;
+    }
 });
 }

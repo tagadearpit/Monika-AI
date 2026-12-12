@@ -96,7 +96,7 @@
         <a href="/" class="legal-back">← Back to Monika AI</a>
         <div class="legal-header">
             <h1 class="title-gradient">Privacy Policy</h1>
-            <p class="legal-updated">Last updated: August 3, 2026</p>
+            <p class="legal-updated">Last updated: December 13, 2026</p>
         </div>
 
         <div class="legal-section">
@@ -117,6 +117,7 @@
                 <li><strong>Attachments metadata</strong> — File name, MIME type, size, and kind (image/PDF/text) for files you attach to messages. Raw file data is transmitted to the AI provider for analysis but is <strong>not</strong> persistently stored in our database.</li>
                 <li><strong>Reminders</strong> — Reminder text, scheduled time, recurrence, and delivery status for reminders you create.</li>
                 <li><strong>Usage metrics</strong> — Daily counts of messages sent, images processed, and estimated token usage, aggregated per user per day.</li>
+                <li><strong>Hashed daily quota counters</strong> — Cryptographically hashed (HMAC-SHA256) per-user daily request counters used strictly to enforce daily AI message, image, utility, and text-to-speech limits without storing raw email addresses or phone numbers in the quota enforcement collection.</li>
             </ul>
         </div>
 
@@ -163,6 +164,7 @@
                 <li><strong>OTP codes</strong> — Automatically expire and are deleted after 5 minutes.</li>
                 <li><strong>Audit events</strong> — Automatically deleted after 180 days.</li>
                 <li><strong>Usage metrics</strong> — Retained indefinitely in aggregate form (daily counts only, no message content).</li>
+                <li><strong>Hashed daily quota counters</strong> — Automatically expire and are deleted after 3 days (72 hours) via database TTL.</li>
             </ul>
         </div>
 
@@ -174,7 +176,7 @@
                 <li><strong>Delete conversations</strong> — You can delete individual conversations from the sidebar, or clear all chat history from the sidebar footer.</li>
                 <li><strong>Delete memories</strong> — You can remove individual memories or clear all stored memories from Settings → Memory.</li>
                 <li><strong>Revoke sessions</strong> — You can log out individual devices or all other devices from Settings → Devices.</li>
-                <li><strong>Delete your account</strong> — You can permanently delete your account and all associated data (messages, conversations, memories, sessions, reminders, push subscriptions, settings, and usage data) from Settings → Privacy → "Delete my account and all data." This action is irreversible.</li>
+                <li><strong>Delete your account</strong> — You can permanently delete your account and all associated data (messages, conversations, memories, sessions, reminders, push subscriptions, settings, and usage metrics) from Settings → Privacy → "Delete my account and all data." This action is irreversible. Short-lived hashed quota enforcement counters automatically expire after 3 days so daily limits cannot be bypassed by repeatedly deleting and recreating an account.</li>
             </ul>
             <p>If you need assistance exercising your rights, contact us at <strong>tagadearpit@gmail.com</strong>.</p>
         </div>
@@ -186,6 +188,7 @@
                 <li>All connections are encrypted via HTTPS/TLS.</li>
                 <li>Refresh tokens are hashed before storage; raw tokens are never persisted.</li>
                 <li>OTP codes are cryptographically hashed (HMAC-SHA256) before storage.</li>
+                <li>Daily quota enforcement counters are keyed using an HMAC-SHA256 hash of your user identifier and automatically deleted after 3 days.</li>
                 <li>IP addresses are hashed and never stored in plain text.</li>
                 <li>CSRF double-submit token protection on all state-changing requests.</li>
                 <li>Content Security Policy (CSP) headers restrict script and resource loading.</li>
