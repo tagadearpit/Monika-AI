@@ -53,20 +53,24 @@ const {
     Message,
     Fact,
     Otp,
+    OtpRateLimit,
     WelcomeTrack,
     User,
     Session,
     Reminder,
     PushSubscription,
     AuditEvent,
-    UsageDaily
+    UsageDaily,
+    QuotaUsage
 } = require('./models');
 const validators = require('./validation');
 const {
     positiveInteger,
     normalizeEmail,
     hashValue,
+    hmacSha256,
     hashOtp,
+    isValidPushEndpoint,
     maskIdentifier,
     resolveTimeZone,
     getCurrentDateTime,
@@ -113,6 +117,17 @@ const SESSION_TTL_MS = SESSION_TTL_DAYS * 24 * 60 * 60 * 1000;
 const MAX_SESSIONS_PER_USER = positiveInteger(process.env.MAX_SESSIONS_PER_USER, 10);
 const MAX_DAILY_MESSAGES = positiveInteger(process.env.MAX_DAILY_MESSAGES, 250);
 const MAX_DAILY_IMAGES = positiveInteger(process.env.MAX_DAILY_IMAGES, 25);
+const MAX_DAILY_UTILITIES = positiveInteger(process.env.MAX_DAILY_UTILITIES, 30);
+const MAX_DAILY_TTS = positiveInteger(process.env.MAX_DAILY_TTS, 300);
+const getMaxDailyMessages = () => positiveInteger(process.env.MAX_DAILY_MESSAGES, MAX_DAILY_MESSAGES);
+const getMaxDailyImages = () => positiveInteger(process.env.MAX_DAILY_IMAGES, MAX_DAILY_IMAGES);
+const getMaxDailyUtilities = () => positiveInteger(process.env.MAX_DAILY_UTILITIES, MAX_DAILY_UTILITIES);
+const getMaxDailyTts = () => positiveInteger(process.env.MAX_DAILY_TTS, MAX_DAILY_TTS);
+const OTP_SEND_EMAIL_LIMIT = 5;
+const OTP_SEND_EMAIL_WINDOW_MS = 60 * 60 * 1000;
+const OTP_VERIFY_EMAIL_LIMIT = 10;
+const OTP_VERIFY_EMAIL_WINDOW_MS = 24 * 60 * 60 * 1000;
+const QUOTA_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const MAX_ATTACHMENT_BYTES = positiveInteger(process.env.MAX_ATTACHMENT_BYTES, 8 * 1024 * 1024);
 const MAX_TOTAL_ATTACHMENT_BYTES = positiveInteger(process.env.MAX_TOTAL_ATTACHMENT_BYTES, 18 * 1024 * 1024);
 const ESTIMATED_COST_PER_MILLION_TOKENS_USD = Math.max(Number.parseFloat(process.env.ESTIMATED_COST_PER_MILLION_TOKENS_USD || '0') || 0, 0);
@@ -289,8 +304,17 @@ app.use(cors({
     exposedHeaders: ['Content-Disposition', 'X-Request-ID']
 }));
 
-app.use(express.json({ limit: '24mb', strict: true }));
-app.use(express.urlencoded({ limit: '2mb', extended: true }));
+const isLargeAiBodyRoute = (req) => {
+    if (req.method !== 'POST') return false;
+    const normalizedPath = req.path.length > 1 ? req.path.replace(/\/+$/, '').toLowerCase() : req.path;
+    return normalizedPath === '/ask' || normalizedPath === '/api/ask/stream';
+};
+const defaultJsonParser = express.json({ limit: '100kb', strict: true });
+const defaultUrlencodedParser = express.urlencoded({ limit: '100kb', extended: true });
+const largeJsonParser = express.json({ limit: '24mb', strict: true });
+
+app.use((req, res, next) => (isLargeAiBodyRoute(req) ? next() : defaultJsonParser(req, res, next)));
+app.use((req, res, next) => (isLargeAiBodyRoute(req) ? next() : defaultUrlencodedParser(req, res, next)));
 app.use(cookieParser());
 
 // Custom double-submit CSRF protection (replaces deprecated/archived csurf)
@@ -341,68 +365,75 @@ app.use((req, res, next) => {
     return next();
 });
 
-const createLimiter = (auditAction, options) => rateLimit({
+const createLimiterOptions = (auditAction, options) => ({
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     handler(req, res, _next, limiterOptions) {
-        AuditEvent.create({
-            action: auditAction,
-            userId: req.user?.sessionId || null,
-            requestId: req.requestId || null,
-            metadata: { path: req.path, method: req.method }
-        }).catch((error) => log('error', 'audit_write_failed', { action: auditAction, message: error.message }));
+        const isFirstBlockedInWindow = Boolean(
+            auditAction
+            && req.rateLimit
+            && req.rateLimit.used === req.rateLimit.limit + 1
+        );
+        if (isFirstBlockedInWindow) {
+            AuditEvent.create({
+                action: auditAction,
+                userId: req.user?.sessionId || null,
+                requestId: req.requestId || null,
+                metadata: { path: req.path, method: req.method }
+            }).catch((error) => log('error', 'audit_write_failed', { action: auditAction, message: error.message }));
+        }
         return res.status(limiterOptions.statusCode).json(limiterOptions.message);
     },
     ...options
 });
 
-const askLimiter = createLimiter('rate_limit.ask', {
+const askLimiter = rateLimit(createLimiterOptions('rate_limit.ask', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.ASK_RATE_LIMIT, 100),
     message: { error: 'Rate limit exceeded.', code: 'RATE_LIMITED' }
-});
-const authLimiter = createLimiter('rate_limit.auth', {
+}));
+const authLimiter = rateLimit(createLimiterOptions('rate_limit.auth', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.AUTH_RATE_LIMIT, 20),
     message: { error: 'Too many authentication attempts.', code: 'AUTH_RATE_LIMITED' }
-});
-const refreshLimiter = createLimiter('rate_limit.refresh', {
+}));
+const refreshLimiter = rateLimit(createLimiterOptions('rate_limit.refresh', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.REFRESH_RATE_LIMIT, 60),
     message: { error: 'Too many session refresh requests.', code: 'REFRESH_RATE_LIMITED' }
-});
-const emailLimiter = createLimiter('rate_limit.otp', {
+}));
+const emailLimiter = rateLimit(createLimiterOptions('rate_limit.otp', {
     windowMs: 60 * 60 * 1000,
     limit: 5,
     message: { error: 'OTP request limit exceeded for this network.', code: 'OTP_RATE_LIMITED' }
-});
-const adminLimiter = createLimiter('rate_limit.admin', {
+}));
+const adminLimiter = rateLimit(createLimiterOptions('rate_limit.admin', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.ADMIN_RATE_LIMIT, 300),
     message: { error: 'Admin request rate limit exceeded.', code: 'ADMIN_RATE_LIMITED' }
-});
-const pushSubscribeLimiter = createLimiter('rate_limit.push_subscribe', {
+}));
+const pushSubscribeLimiter = rateLimit(createLimiterOptions('rate_limit.push_subscribe', {
     windowMs: 15 * 60 * 1000,
     limit: 5,
     message: { error: 'Too many push subscription attempts. Try again later.', code: 'RATE_LIMITED' },
     keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
-});
-const healthLimiter = createLimiter('rate_limit.health', {
+}));
+const healthLimiter = rateLimit(createLimiterOptions(null, {
     windowMs: 60 * 1000,
     limit: 120,
     message: { error: 'Too many health check requests.', code: 'RATE_LIMITED' }
-});
-const ttsIpLimiter = createLimiter('rate_limit.tts_ip', {
+}));
+const ttsIpLimiter = rateLimit(createLimiterOptions('rate_limit.tts_ip', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.TTS_RATE_LIMIT, 30) * 2,
     message: { error: 'Too many text-to-speech requests from this IP. Please try again later.', code: 'RATE_LIMITED' }
-});
-const ttsLimiter = createLimiter('rate_limit.tts', {
+}));
+const ttsLimiter = rateLimit(createLimiterOptions('rate_limit.tts', {
     windowMs: 15 * 60 * 1000,
     limit: positiveInteger(process.env.TTS_RATE_LIMIT, 30),
     message: { error: 'Too many text-to-speech requests. Please try again later.', code: 'RATE_LIMITED' },
     keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
-});
+}));
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const phoneRegex = /^\+[1-9]\d{7,14}$/;
@@ -738,24 +769,6 @@ const authenticateToken = async (req, res, next) => {
     }
 };
 
-const authenticateLegacyToken = (req, res, next) => {
-    const token = extractBearerToken(req);
-    if (!token) return res.status(401).json({ error: 'Authentication required.', code: 'AUTH_REQUIRED' });
-    try {
-        const payload = jwt.verify(token, process.env.JWT_SECRET, { 
-            algorithms: ['HS256'],
-            issuer: ACCESS_TOKEN_ISSUER,
-            audience: ACCESS_TOKEN_AUDIENCE
-        });
-        const userId = payload.sessionId || payload.sub;
-        if (!userId) return res.status(401).json({ error: 'Invalid legacy token.', code: 'AUTH_INVALID' });
-        req.user = { sessionId: userId };
-        return next();
-    } catch (_) {
-        return res.status(401).json({ error: 'Legacy session is invalid or expired.', code: 'AUTH_INVALID' });
-    }
-};
-
 const requireAdminSession = (req, res, next) => {
     const token = req.cookies[ADMIN_COOKIE_NAME];
     if (!token) return res.status(401).json({ error: 'Admin session required.', code: 'ADMIN_AUTH_REQUIRED' });
@@ -825,22 +838,141 @@ const getUserSettings = async (userId) => {
     return user.settings || {};
 };
 
-const enforceDailyUsage = async (userId, timeZone, imageCount) => {
-    const dateKey = dateKeyForTimeZone(timeZone);
-    const usage = await UsageDaily.findOne({ userId, dateKey }).lean();
-    if ((usage?.messageCount || 0) >= MAX_DAILY_MESSAGES) {
+const quotaUserKey = (userId) => hmacSha256(process.env.JWT_SECRET, String(userId));
+
+const ensureQuotaRecord = async (userKey, dateKey) => {
+    const expiresAt = new Date(Date.now() + QUOTA_TTL_MS);
+    try {
+        await QuotaUsage.updateOne(
+            { userKey, dateKey },
+            {
+                $setOnInsert: {
+                    userKey,
+                    dateKey,
+                    messageCount: 0,
+                    imageCount: 0,
+                    utilityCount: 0,
+                    ttsCount: 0,
+                    expiresAt
+                }
+            },
+            { upsert: true }
+        );
+    } catch (error) {
+        if (error?.code !== 11000) throw error;
+    }
+};
+
+const reserveChatQuota = async (userId, imageCount = 0) => {
+    const dateKey = dateKeyForTimeZone(DEFAULT_TIME_ZONE);
+    const userKey = quotaUserKey(userId);
+    const maxMessages = getMaxDailyMessages();
+    const maxImages = getMaxDailyImages();
+    await ensureQuotaRecord(userKey, dateKey);
+
+    const filter = {
+        userKey,
+        dateKey,
+        messageCount: mongoose.trusted({ $lt: maxMessages })
+    };
+    if (imageCount > 0) {
+        filter.imageCount = mongoose.trusted({ $lte: maxImages - imageCount });
+    }
+    const reserved = await QuotaUsage.findOneAndUpdate(
+        filter,
+        { $inc: { messageCount: 1, imageCount } },
+        { returnDocument: 'after' }
+    );
+    if (!reserved) {
+        const current = await QuotaUsage.findOne({ userKey, dateKey });
+        if (imageCount > 0 && (current?.imageCount || 0) + imageCount > maxImages) {
+            const error = new Error('Daily image limit reached.');
+            error.status = 429;
+            error.code = 'DAILY_IMAGE_LIMIT';
+            throw error;
+        }
         const error = new Error('Daily message limit reached.');
         error.status = 429;
         error.code = 'DAILY_MESSAGE_LIMIT';
         throw error;
     }
-    if ((usage?.imageCount || 0) + imageCount > MAX_DAILY_IMAGES) {
-        const error = new Error('Daily image limit reached.');
+    return { userKey, dateKey, imageCount };
+};
+
+const refundChatQuota = async ({ userKey, dateKey, imageCount = 0 }) => {
+    const filter = {
+        userKey,
+        dateKey,
+        messageCount: mongoose.trusted({ $gt: 0 })
+    };
+    if (imageCount > 0) {
+        filter.imageCount = mongoose.trusted({ $gte: imageCount });
+    }
+    await QuotaUsage.updateOne(
+        filter,
+        { $inc: { messageCount: -1, imageCount: -imageCount } }
+    );
+};
+
+const reserveCounterQuota = async ({ userId, field, limit, errorMessage, errorCode }) => {
+    const dateKey = dateKeyForTimeZone(DEFAULT_TIME_ZONE);
+    const userKey = quotaUserKey(userId);
+    await ensureQuotaRecord(userKey, dateKey);
+    const reserved = await QuotaUsage.findOneAndUpdate(
+        { userKey, dateKey, [field]: mongoose.trusted({ $lt: limit }) },
+        { $inc: { [field]: 1 } },
+        { returnDocument: 'after' }
+    );
+    if (!reserved) {
+        const error = new Error(errorMessage);
         error.status = 429;
-        error.code = 'DAILY_IMAGE_LIMIT';
+        error.code = errorCode;
         throw error;
     }
-    return dateKey;
+    return { userKey, dateKey, field };
+};
+
+const refundCounterQuota = async ({ userKey, dateKey, field }) => {
+    await QuotaUsage.updateOne(
+        { userKey, dateKey, [field]: mongoose.trusted({ $gt: 0 }) },
+        { $inc: { [field]: -1 } }
+    );
+};
+
+const consumeOtpRateLimit = async ({ scope, email, limit, windowMs }) => {
+    const now = new Date();
+    const key = `${scope}:${hmacSha256(OTP_SECRET, email)}`;
+    await OtpRateLimit.deleteOne({ key, expiresAt: mongoose.trusted({ $lte: now }) });
+    const update = {
+        $inc: { count: 1 },
+        $setOnInsert: { key, expiresAt: new Date(now.getTime() + windowMs) }
+    };
+    let record;
+    try {
+        record = await OtpRateLimit.findOneAndUpdate(
+            { key },
+            update,
+            { upsert: true, returnDocument: 'after' }
+        );
+    } catch (error) {
+        if (error?.code !== 11000) throw error;
+        record = await OtpRateLimit.findOneAndUpdate(
+            { key },
+            { $inc: { count: 1 } },
+            { returnDocument: 'after' }
+        );
+        if (!record) {
+            record = await OtpRateLimit.findOneAndUpdate(
+                { key },
+                update,
+                { upsert: true, returnDocument: 'after' }
+            );
+        }
+    }
+    return {
+        allowed: Boolean(record && record.count <= limit),
+        count: record?.count || 0
+    };
 };
 
 const incrementUsage = async ({ userId, dateKey, imageCount, inputCharacters, outputCharacters }) => {
@@ -1018,7 +1150,7 @@ const generateContent = async (request, streaming = false) => {
         quotaErr.errorDetails = [{ retryDelay: '30s' }];
         throw quotaErr;
     }
-    if (process.env.FAKE_AI_RESPONSES === 'true') {
+    if (process.env.FAKE_AI_RESPONSES === 'true' || process.env.FAKE_AI_RESPONSES === 'slow_stream' || process.env.FAKE_AI_RESPONSES === 'mid_stream_error') {
         if (request?.config?.responseModalities?.[0] === 'AUDIO') {
             return {
                 candidates: [{
@@ -1038,8 +1170,14 @@ const generateContent = async (request, streaming = false) => {
             ? JSON.stringify({ text: 'Test reminder', dueAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(), recurrence: 'none' })
             : '[HAPPY] Test response from Monika.';
         if (streaming) {
+            const mode = process.env.FAKE_AI_RESPONSES;
             return (async function* fakeStream() {
                 yield { text: fakeText.slice(0, Math.ceil(fakeText.length / 2)) };
+                if (mode === 'slow_stream') {
+                    await new Promise((resolve) => setTimeout(resolve, 150));
+                } else if (mode === 'mid_stream_error') {
+                    throw new Error('Upstream stream failed mid-response.');
+                }
                 yield { text: fakeText.slice(Math.ceil(fakeText.length / 2)) };
             }());
         }
@@ -1077,7 +1215,7 @@ const extractMemoryInBackground = async (userId, question) => {
         });
         const fact = xss(String(result.text || '').trim(), { whiteList: {}, stripIgnoredTag: true }).slice(0, 500);
         if (!fact || fact.toUpperCase() === 'NONE') return;
-        
+
         const sensitivePattern = /(password|secret|api[_-]?key|token)|\b\d{13,19}\b|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/i;
         if (sensitivePattern.test(fact)) return;
 
@@ -1132,7 +1270,6 @@ const prepareAskContext = async (userId, payload) => {
     const resolvedZone = resolveTimeZone(payload.timeZone, DEFAULT_TIME_ZONE);
     const currentDateTime = getCurrentDateTime(resolvedZone);
     const normalized = normalizeAttachments(payload.attachments || []);
-    const dateKey = await enforceDailyUsage(userId, resolvedZone, normalized.imageCount);
 
     let question = xss(payload.question || '', { whiteList: {}, stripIgnoredTag: true }).trim();
     let shouldStoreUserMessage = true;
@@ -1177,47 +1314,54 @@ const prepareAskContext = async (userId, payload) => {
         shouldStoreUserMessage = false;
     }
 
-    if (shouldStoreUserMessage) {
-        await Message.create({
-            conversationId: conversation._id,
-            userId,
-            role: 'user',
-            content: question || 'Analyze the attached content.',
-            attachments: normalized.metadata
+    const quotaReservation = await reserveChatQuota(userId, normalized.imageCount);
+    try {
+        if (shouldStoreUserMessage) {
+            await Message.create({
+                conversationId: conversation._id,
+                userId,
+                role: 'user',
+                content: question || 'Analyze the attached content.',
+                attachments: normalized.metadata
+            });
+        }
+
+        const [history, memories] = await Promise.all([
+            Message.find({ conversationId: conversation._id, userId })
+                .sort({ createdAt: -1 })
+                .limit(16)
+                .select('role content createdAt')
+                .lean(),
+            effectiveSettings.memoryEnabled
+                ? Fact.find({ sessionId: userId }).sort({ updatedAt: -1, timestamp: -1 }).limit(20).lean()
+                : Promise.resolve([])
+        ]);
+
+        const parts = buildPrompt({
+            question,
+            settings: effectiveSettings,
+            currentDateTime,
+            memories,
+            history: history.reverse(),
+            attachmentParts: normalized.promptParts
         });
+
+        const inputCharacters = parts.reduce((total, part) => total + (typeof part.text === 'string' ? part.text.length : 0), 0);
+        return {
+            conversation,
+            effectiveSettings,
+            question,
+            normalized,
+            dateKey: quotaReservation.dateKey,
+            quotaReservation,
+            parts,
+            inputCharacters,
+            shouldStoreUserMessage
+        };
+    } catch (error) {
+        await refundChatQuota(quotaReservation).catch(() => { });
+        throw error;
     }
-
-    const [history, memories] = await Promise.all([
-        Message.find({ conversationId: conversation._id, userId })
-            .sort({ createdAt: -1 })
-            .limit(16)
-            .select('role content createdAt')
-            .lean(),
-        effectiveSettings.memoryEnabled
-            ? Fact.find({ sessionId: userId }).sort({ updatedAt: -1, timestamp: -1 }).limit(20).lean()
-            : Promise.resolve([])
-    ]);
-
-    const parts = buildPrompt({
-        question,
-        settings: effectiveSettings,
-        currentDateTime,
-        memories,
-        history: history.reverse(),
-        attachmentParts: normalized.promptParts
-    });
-
-    const inputCharacters = parts.reduce((total, part) => total + (typeof part.text === 'string' ? part.text.length : 0), 0);
-    return {
-        conversation,
-        effectiveSettings,
-        question,
-        normalized,
-        dateKey,
-        parts,
-        inputCharacters,
-        shouldStoreUserMessage
-    };
 };
 
 const updateConversationAfterResponse = async (conversation, question, reply) => {
@@ -1270,6 +1414,11 @@ const deliverReminder = async (reminder) => {
     });
 
     for (const subscription of subscriptions) {
+        if (!isValidPushEndpoint(subscription.endpoint)) {
+            await PushSubscription.deleteOne({ _id: subscription._id });
+            log('warn', 'push_invalid_endpoint_deleted', { reminderId: String(reminder._id) });
+            continue;
+        }
         try {
             await webPush.sendNotification({
                 endpoint: subscription.endpoint,
@@ -1470,16 +1619,26 @@ app.post('/api/auth/send-otp', verifyTrustedOrigin, emailLimiter, async (req, re
     if (existing?.suspendedAt) return res.status(403).json({ error: 'This account is suspended.', code: 'ACCOUNT_SUSPENDED' });
 
     try {
-        const existingOtp = await Otp.findOne({ email }).select('+plainCode');
-        let otpCode = existingOtp?.plainCode;
-        if (!otpCode) {
-            otpCode = crypto.randomInt(100000, 1000000).toString();
-            await Otp.findOneAndUpdate(
-                { email },
-                { $set: { code: hashOtp(OTP_SECRET, email, otpCode), plainCode: otpCode, attempts: 0, createdAt: new Date() } },
-                { upsert: true, setDefaultsOnInsert: true }
-            );
+        const sendLimit = await consumeOtpRateLimit({
+            scope: 'send',
+            email,
+            limit: OTP_SEND_EMAIL_LIMIT,
+            windowMs: OTP_SEND_EMAIL_WINDOW_MS
+        });
+        if (!sendLimit.allowed) {
+            recordAudit('auth.otp_send_rate_limited', null, req, { email, method: 'email' });
+            return res.status(429).json({
+                error: 'Too many login codes requested for this email. Please wait an hour and try again.',
+                code: 'OTP_SEND_RATE_LIMITED'
+            });
         }
+
+        const otpCode = crypto.randomInt(100000, 1000000).toString();
+        await Otp.findOneAndUpdate(
+            { email },
+            { $set: { code: hashOtp(OTP_SECRET, email, otpCode), attempts: 0, createdAt: new Date() } },
+            { upsert: true, setDefaultsOnInsert: true }
+        );
         const otpEmail = buildOtpEmail({ otpCode, appUrl: APP_URL });
         await transporter.sendMail({
             from: `"Monika AI" <${process.env.SMTP_FROM_EMAIL || 'noreply@monika-ai.com'}>`,
@@ -1503,6 +1662,21 @@ app.post('/api/auth/verify-otp', verifyTrustedOrigin, authLimiter, async (req, r
         return res.status(400).json({ error: 'Invalid verification payload.', code: 'INVALID_PAYLOAD' });
     }
     try {
+        // Count verification attempts per email over 24h BEFORE comparing the code; never reset on code resend
+        const verifyLimit = await consumeOtpRateLimit({
+            scope: 'verify',
+            email,
+            limit: OTP_VERIFY_EMAIL_LIMIT,
+            windowMs: OTP_VERIFY_EMAIL_WINDOW_MS
+        });
+        if (!verifyLimit.allowed) {
+            recordAudit('auth.otp_verify_rate_limited', null, req, { email, method: 'email' });
+            return res.status(429).json({
+                error: 'Too many verification attempts for this email. Try again in 24 hours.',
+                code: 'OTP_VERIFY_RATE_LIMITED'
+            });
+        }
+
         // Atomically claim an attempt slot — prevents concurrent reads from seeing stale counts
         const record = await Otp.findOneAndUpdate(
             { email, attempts: mongoose.trusted({ $lt: 5 }) },
@@ -1576,17 +1750,6 @@ app.post('/api/auth/accept-terms', verifyTrustedOrigin, authLimiter, authenticat
     } catch (error) {
         log('error', 'legal_acceptance_failed', { requestId: req.requestId, message: error.message });
         return res.status(500).json({ error: 'Unable to record legal acceptance.', code: 'LEGAL_ACCEPTANCE_FAILED' });
-    }
-});
-
-app.post('/api/auth/upgrade', verifyTrustedOrigin, authLimiter, authenticateLegacyToken, async (req, res) => {
-    try {
-        const existing = await User.findOne({ sessionId: req.user.sessionId }).select('suspendedAt').lean();
-        if (existing?.suspendedAt) return res.status(403).json({ error: 'This account is suspended.', code: 'ACCOUNT_SUSPENDED' });
-        const session = await issuePersistentSession(req.user.sessionId, req, res);
-        return res.json({ success: true, ...session });
-    } catch (error) {
-        return res.status(500).json({ error: 'Session upgrade failed.', code: 'SESSION_UPGRADE_FAILED' });
     }
 });
 
@@ -1779,10 +1942,10 @@ app.get('/api/search', authenticateToken, async (req, res) => {
 app.get('/api/conversations/:id/export', authenticateToken, async (req, res) => {
     const conversation = await getOwnedConversation(req.user.sessionId, req.params.id);
     if (!conversation) return res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND' });
-    
+
     const format = String(req.query.format || 'txt').toLowerCase();
     const fileBase = sanitizeFileName(conversation.title).replace(/\s+/g, '-').toLowerCase() || 'conversation';
-    
+
     const query = Message.find({ conversationId: conversation._id, userId: req.user.sessionId })
         .sort({ createdAt: 1 })
         .limit(5000);
@@ -1794,7 +1957,7 @@ app.get('/api/conversations/:id/export', authenticateToken, async (req, res) => 
         doc.pipe(res);
         doc.fontSize(20).text(conversation.title, { align: 'center' });
         doc.moveDown();
-        
+
         const cursor = query.cursor();
         for await (const message of cursor) {
             const label = message.role === 'model' ? 'Monika' : message.role === 'user' ? 'You' : 'System';
@@ -1927,9 +2090,11 @@ app.post('/api/messages/:id/feedback', verifyTrustedOrigin, authenticateToken, v
     return res.json(message.feedback);
 });
 
-app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, validateBody(validators.ask), async (req, res) => {
+app.post('/api/ask/stream', verifyTrustedOrigin, askLimiter, authenticateToken, largeJsonParser, validateBody(validators.ask), async (req, res) => {
     let disconnected = false;
-    res.on('close', () => { disconnected = true; });
+    res.on('close', () => {
+        if (!res.writableEnded) disconnected = true;
+    });
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1938,8 +2103,10 @@ app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, 
     res.flushHeaders?.();
 
     const startedAt = Date.now();
+    let context = null;
+    let hasOutput = false;
     try {
-        const context = await prepareAskContext(req.user.sessionId, req.validatedBody);
+        context = await prepareAskContext(req.user.sessionId, req.validatedBody);
         sendSse(res, 'meta', {
             conversationId: String(context.conversation._id),
             conversationTitle: context.conversation.title
@@ -1956,6 +2123,7 @@ app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, 
             if (disconnected) break;
             const text = String(chunk.text || '');
             if (!text) continue;
+            hasOutput = true;
             reply += text;
             sendSse(res, 'delta', { text });
         }
@@ -1999,6 +2167,9 @@ app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, 
         });
         return undefined;
     } catch (error) {
+        if (context?.quotaReservation && !hasOutput && !disconnected) {
+            await refundChatQuota(context.quotaReservation).catch(() => { });
+        }
         log('error', 'generation_failed', { requestId: req.requestId, message: error.message });
         recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: error.code || 'AI_PIPELINE_FAILED' });
         sendSse(res, 'error', {
@@ -2011,10 +2182,12 @@ app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, 
     }
 });
 
-app.post('/ask', verifyTrustedOrigin, authenticateToken, askLimiter, validateBody(validators.ask), async (req, res) => {
+app.post('/ask', verifyTrustedOrigin, askLimiter, authenticateToken, largeJsonParser, validateBody(validators.ask), async (req, res) => {
     const startedAt = Date.now();
+    let context = null;
+    let hasOutput = false;
     try {
-        const context = await prepareAskContext(req.user.sessionId, req.validatedBody);
+        context = await prepareAskContext(req.user.sessionId, req.validatedBody);
         const result = await generateContent({
             model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
             contents: [{ role: 'user', parts: context.parts }],
@@ -2023,6 +2196,7 @@ app.post('/ask', verifyTrustedOrigin, authenticateToken, askLimiter, validateBod
         const reply = String(result.text || '').trim();
         const strippedForValidation = reply.replace(/^\[(NORMAL|HAPPY|LOVING|ANGRY|SAD)\]\s*/i, '').trim();
         if (!strippedForValidation) throw new Error('Gemini returned no usable text response.');
+        hasOutput = true;
         const message = await Message.create({
             conversationId: context.conversation._id,
             userId: req.user.sessionId,
@@ -2045,6 +2219,9 @@ app.post('/ask', verifyTrustedOrigin, authenticateToken, askLimiter, validateBod
             durationMs: Date.now() - startedAt
         });
     } catch (error) {
+        if (context?.quotaReservation && !hasOutput) {
+            await refundChatQuota(context.quotaReservation).catch(() => { });
+        }
         log('error', 'generation_failed', { requestId: req.requestId, message: error.message });
         recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: error.code || 'AI_PIPELINE_FAILED' });
         return res.status(error.status || 500).json({
@@ -2067,16 +2244,47 @@ app.post('/api/journal/generate', verifyTrustedOrigin, authenticateToken, askLim
     }).sort({ createdAt: 1 }).limit(500).select('role content createdAt').lean();
     if (messages.length === 0) return res.status(404).json({ error: 'No conversations are available for this period.', code: 'NO_JOURNAL_DATA' });
     const transcript = messages.map((item) => `${item.role}: ${item.content}`).join('\n').slice(0, 80_000);
-    const result = await generateContent({
-        model: process.env.GEMINI_FACT_MODEL || 'gemini-2.5-flash-lite',
-        contents: `Create a private ${req.validatedBody.period} recap from this conversation transcript. Summarize themes, progress, useful highlights, and possible next steps. Do not diagnose mental health or infer sensitive traits.\n\n${transcript}`,
-        config: { temperature: 0.3 }
-    }, false);
-    return res.json({ period: req.validatedBody.period, summary: String(result.text || '').trim() });
+
+    let reservation = null;
+    let hasOutput = false;
+    try {
+        reservation = await reserveCounterQuota({
+            userId: req.user.sessionId,
+            field: 'utilityCount',
+            limit: getMaxDailyUtilities(),
+            errorMessage: 'Daily AI utility limit reached.',
+            errorCode: 'DAILY_UTILITY_LIMIT'
+        });
+        const result = await generateContent({
+            model: process.env.GEMINI_FACT_MODEL || 'gemini-2.5-flash-lite',
+            contents: `Create a private ${req.validatedBody.period} recap from this conversation transcript. Summarize themes, progress, useful highlights, and possible next steps. Do not diagnose mental health or infer sensitive traits.\n\n${transcript}`,
+            config: { temperature: 0.3 }
+        }, false);
+        const summary = String(result.text || '').trim();
+        if (summary) hasOutput = true;
+        return res.json({ period: req.validatedBody.period, summary });
+    } catch (error) {
+        if (reservation && !hasOutput) {
+            await refundCounterQuota(reservation).catch(() => { });
+        }
+        if (error.status === 429) {
+            return res.status(429).json({ error: error.message, code: error.code });
+        }
+        throw error;
+    }
 });
 
 app.post('/api/tts', verifyTrustedOrigin, ttsIpLimiter, authenticateToken, ttsLimiter, validateBody(validators.ttsRequest), async (req, res) => {
+    let reservation = null;
+    let hasOutput = false;
     try {
+        reservation = await reserveCounterQuota({
+            userId: req.user.sessionId,
+            field: 'ttsCount',
+            limit: getMaxDailyTts(),
+            errorMessage: 'Daily AI voice limit reached.',
+            errorCode: 'DAILY_TTS_LIMIT'
+        });
         const { text } = req.validatedBody;
         const result = await generateContent({
             model: process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts',
@@ -2092,18 +2300,25 @@ app.post('/api/tts', verifyTrustedOrigin, ttsIpLimiter, authenticateToken, ttsLi
                 }
             }
         }, false);
-        
+
         const inlineData = result.candidates?.[0]?.content?.parts?.[0]?.inlineData || result.response?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
         if (!inlineData || !inlineData.data) {
             throw new Error('No audio returned from Gemini.');
         }
-        
+        hasOutput = true;
+
         const pcmBuffer = Buffer.from(inlineData.data, 'base64');
         const wavBuffer = pcmToWav(pcmBuffer, inlineData.mimeType);
         res.setHeader('Content-Type', 'audio/wav');
         res.setHeader('Content-Length', wavBuffer.length);
         return res.send(wavBuffer);
     } catch (error) {
+        if (error.code === 'DAILY_TTS_LIMIT') {
+            return res.status(429).json({ error: error.message, code: error.code });
+        }
+        if (reservation && !hasOutput) {
+            await refundCounterQuota(reservation).catch(() => { });
+        }
         const isQuota = error.status === 429 || error.code === 429 || /RESOURCE_EXHAUSTED|429/i.test(error.message);
         if (isQuota) {
             let retryAfterSeconds = null;
@@ -2178,22 +2393,43 @@ app.post('/api/reminders/parse', verifyTrustedOrigin, authenticateToken, askLimi
         config: { temperature: 0, responseMimeType: 'application/json' }
     };
     const isAiBusy = (err) => err.status === 429 || err.status === 503 || String(err.message || '').includes('UNAVAILABLE');
+    let reservation = null;
+    let hasOutput = false;
     let result;
     try {
-        result = await generateContent(aiRequest, false);
-    } catch (firstError) {
-        if (!isAiBusy(firstError)) throw firstError;
-        log('warn', 'reminder_parse_ai_busy_retrying', { requestId: req.requestId, message: firstError.message });
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        reservation = await reserveCounterQuota({
+            userId: req.user.sessionId,
+            field: 'utilityCount',
+            limit: getMaxDailyUtilities(),
+            errorMessage: 'Daily AI utility limit reached.',
+            errorCode: 'DAILY_UTILITY_LIMIT'
+        });
         try {
             result = await generateContent(aiRequest, false);
-        } catch (secondError) {
-            if (isAiBusy(secondError)) {
-                log('warn', 'reminder_parse_ai_busy', { requestId: req.requestId, message: secondError.message });
-                return res.status(503).json({ error: 'The assistant is busy. Please try again in a moment.', code: 'AI_BUSY' });
+        } catch (firstError) {
+            if (!isAiBusy(firstError)) throw firstError;
+            log('warn', 'reminder_parse_ai_busy_retrying', { requestId: req.requestId, message: firstError.message });
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            try {
+                result = await generateContent(aiRequest, false);
+            } catch (secondError) {
+                if (isAiBusy(secondError)) {
+                    await refundCounterQuota(reservation).catch(() => { });
+                    log('warn', 'reminder_parse_ai_busy', { requestId: req.requestId, message: secondError.message });
+                    return res.status(503).json({ error: 'The assistant is busy. Please try again in a moment.', code: 'AI_BUSY' });
+                }
+                throw secondError;
             }
-            throw secondError;
         }
+        if (String(result?.text || '').trim()) hasOutput = true;
+    } catch (error) {
+        if (reservation && !hasOutput) {
+            await refundCounterQuota(reservation).catch(() => { });
+        }
+        if (error.status === 429) {
+            return res.status(429).json({ error: error.message, code: error.code });
+        }
+        throw error;
     }
     try {
         const parsed = JSON.parse(String(result.text || '{}'));
@@ -2267,20 +2503,31 @@ app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req,
     const userId = req.user.sessionId;
     const performDelete = async (mongoSession = null) => {
         const options = mongoSession ? { session: mongoSession } : {};
-        await Promise.all([
-            Message.deleteMany({ userId }, options),
-            Conversation.deleteMany({ userId }, options),
-            LegacyChat.deleteMany({ sessionId: userId }, options),
-            Fact.deleteMany({ sessionId: userId }, options),
-            Reminder.deleteMany({ userId }, options),
-            PushSubscription.deleteMany({ userId }, options),
-            UsageDaily.deleteMany({ userId }, options),
-            AuditEvent.deleteMany({ userId }, options),
-            Session.deleteMany({ userId }, options),
-            User.deleteOne({ sessionId: userId }, options),
-            emailRegex.test(userId) ? WelcomeTrack.deleteOne({ email: normalizeEmail(userId) }, options) : Promise.resolve(),
-            emailRegex.test(userId) ? Otp.deleteOne({ email: normalizeEmail(userId) }, options) : Promise.resolve()
-        ]);
+        const operations = [
+            () => Message.deleteMany({ userId }, options),
+            () => Conversation.deleteMany({ userId }, options),
+            () => LegacyChat.deleteMany({ sessionId: userId }, options),
+            () => Fact.deleteMany({ sessionId: userId }, options),
+            () => Reminder.deleteMany({ userId }, options),
+            () => PushSubscription.deleteMany({ userId }, options),
+            () => UsageDaily.deleteMany({ userId }, options),
+            () => AuditEvent.deleteMany({ userId }, options),
+            () => Session.deleteMany({ userId }, options),
+            () => User.deleteOne({ sessionId: userId }, options),
+            ...(emailRegex.test(userId)
+                ? [
+                    () => WelcomeTrack.deleteOne({ email: normalizeEmail(userId) }, options),
+                    () => Otp.deleteOne({ email: normalizeEmail(userId) }, options)
+                ]
+                : [])
+        ];
+        if (mongoSession) {
+            for (const runDelete of operations) {
+                await runDelete();
+            }
+            return;
+        }
+        await Promise.all(operations.map((runDelete) => runDelete()));
     };
 
     const dbSession = await mongoose.startSession();
@@ -2288,7 +2535,7 @@ app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req,
         try {
             await dbSession.withTransaction(() => performDelete(dbSession));
         } catch (error) {
-            if (!/Transaction numbers are only allowed|replica set|Transaction support/i.test(error.message)) throw error;
+            if (!/Transaction numbers are only allowed|replica set|Transaction support|retryable writes/i.test(error.message)) throw error;
             log('warn', 'account_delete_transaction_unavailable', { requestId: req.requestId });
             await performDelete();
         }
@@ -2303,11 +2550,11 @@ app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req,
     }
 });
 
-const adminLoginLimiter = createLimiter('rate_limit.admin_login', {
+const adminLoginLimiter = rateLimit(createLimiterOptions('rate_limit.admin_login', {
     windowMs: 15 * 60 * 1000,
     limit: 8,
     message: { error: 'Too many admin login attempts. Try again later.', code: 'RATE_LIMITED' }
-});
+}));
 
 const ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const ADMIN_LOGIN_MAX_FAILURES = 5;
@@ -2714,6 +2961,9 @@ app.use((error, req, res, next) => {
     if (error?.message === 'Origin is not allowed by CORS policy.') {
         return res.status(403).json({ error: error.message, code: 'ORIGIN_REJECTED', requestId: req.requestId });
     }
+    if (error?.type === 'entity.too.large' || error?.status === 413) {
+        return res.status(413).json({ error: 'Request payload is too large.', code: 'PAYLOAD_TOO_LARGE', requestId: req.requestId });
+    }
     if (error?.name === 'CastError') {
         return res.status(400).json({ error: 'Invalid identifier.', code: 'INVALID_ID', requestId: req.requestId });
     }
@@ -2728,7 +2978,7 @@ const shutdown = async (signal) => {
     log('info', 'shutdown_started', { signal });
     shuttingDown = true;
     clearInterval(reminderWorkerTimer);
-    if (reminderWorkerPromise) await reminderWorkerPromise.catch(() => {});
+    if (reminderWorkerPromise) await reminderWorkerPromise.catch(() => { });
     if (server) await new Promise((resolve) => server.close(resolve));
     await mongoose.connection.close(false);
 };
@@ -2763,6 +3013,7 @@ module.exports = {
     app,
     startServer,
     shutdown,
+    deliverReminder,
     adminFailedAttempts,
     pruneExpiredAdminAttempts,
     DUMMY_ADMIN_PASSWORD_HASH

@@ -150,7 +150,8 @@ test('AI endpoints support complete and streaming responses without exposing raw
         Conversation,
         Message,
         Fact,
-        UsageDaily
+        UsageDaily,
+        QuotaUsage
     } = require('../models');
     const sessionId = new mongoose.Types.ObjectId();
     const conversationId = new mongoose.Types.ObjectId();
@@ -182,7 +183,10 @@ test('AI endpoints support complete and streaming responses without exposing raw
         messageFind: Message.find,
         factFind: Fact.find,
         usageFindOne: UsageDaily.findOne,
-        usageUpdateOne: UsageDaily.updateOne
+        usageUpdateOne: UsageDaily.updateOne,
+        quotaUpdateOne: QuotaUsage.updateOne,
+        quotaFindOneAndUpdate: QuotaUsage.findOneAndUpdate,
+        quotaFindOne: QuotaUsage.findOne
     };
 
     process.env.FAKE_AI_RESPONSES = 'true';
@@ -206,6 +210,9 @@ test('AI endpoints support complete and streaming responses without exposing raw
     Fact.find = () => ({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) });
     UsageDaily.findOne = () => ({ lean: async () => null });
     UsageDaily.updateOne = async () => ({ acknowledged: true });
+    QuotaUsage.updateOne = async () => ({ acknowledged: true });
+    QuotaUsage.findOneAndUpdate = async () => ({ messageCount: 1, imageCount: 0, ttsCount: 1, utilityCount: 0 });
+    QuotaUsage.findOne = async () => null;
 
     try {
         const agent = request.agent(app);
@@ -270,6 +277,9 @@ test('AI endpoints support complete and streaming responses without exposing raw
         Fact.find = originals.factFind;
         UsageDaily.findOne = originals.usageFindOne;
         UsageDaily.updateOne = originals.usageUpdateOne;
+        QuotaUsage.updateOne = originals.quotaUpdateOne;
+        QuotaUsage.findOneAndUpdate = originals.quotaFindOneAndUpdate;
+        QuotaUsage.findOne = originals.quotaFindOne;
     }
 });
 

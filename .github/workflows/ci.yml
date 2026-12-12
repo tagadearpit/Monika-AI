@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 15
     env:
       MONGOMS_DISABLE_POSTINSTALL: '1'
+      RUN_DB_INTEGRATION_TESTS: 'true'
 
     steps:
       - name: Check out repository
