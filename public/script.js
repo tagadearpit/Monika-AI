@@ -1929,6 +1929,19 @@ function playAudioUrl(url) {
     });
 }
 
+function notifyTtsRateLimit(err) {
+    if (!ttsQuotaToastShown) {
+        ttsQuotaToastShown = true;
+        const retrySec = err.retryAfterSeconds;
+        const msg = err.code === 'DAILY_TTS_LIMIT'
+            ? (err.message || 'Daily AI voice limit reached. Try again tomorrow.')
+            : retrySec
+                ? `AI voice is rate-limited right now — try again in ${retrySec}s.`
+                : 'AI voice is rate-limited right now — try again in a bit.';
+        showToast(msg, 'error');
+    }
+}
+
 function createStreamingSpeechPipeline() {
     const mySession = speechSessionId;
     let dispatchedText = '';
@@ -1939,16 +1952,9 @@ function createStreamingSpeechPipeline() {
     const drainDone = new Promise((resolve) => { drainResolve = resolve; });
 
     function handleTtsError(err) {
-        if (err?.status === 429 || err?.code === 'TTS_QUOTA_EXCEEDED') {
+        if (err?.status === 429 || err?.code === 'TTS_QUOTA_EXCEEDED' || err?.code === 'DAILY_TTS_LIMIT') {
             quotaExhausted = true;
-            if (!ttsQuotaToastShown) {
-                ttsQuotaToastShown = true;
-                const retrySec = err.retryAfterSeconds;
-                const msg = retrySec
-                    ? `AI voice is rate-limited right now — try again in ${retrySec}s.`
-                    : 'AI voice is rate-limited right now — try again in a bit.';
-                showToast(msg, 'error');
-            }
+            notifyTtsRateLimit(err);
         } else {
             console.warn('Streaming chunk TTS failed:', err);
         }
@@ -2112,16 +2118,9 @@ async function monikaSpeak(text, onPlaybackEnd) {
     let quotaExhausted = false;
     const audioUrlPromises = chunks.map((chunk) =>
         fetchTtsAudioUrl(chunk).catch((err) => {
-            if (err?.status === 429 || err?.code === 'TTS_QUOTA_EXCEEDED') {
+            if (err?.status === 429 || err?.code === 'TTS_QUOTA_EXCEEDED' || err?.code === 'DAILY_TTS_LIMIT') {
                 quotaExhausted = true;
-                if (!ttsQuotaToastShown) {
-                    ttsQuotaToastShown = true;
-                    const retrySec = err.retryAfterSeconds;
-                    const msg = retrySec
-                        ? `AI voice is rate-limited right now — try again in ${retrySec}s.`
-                        : 'AI voice is rate-limited right now — try again in a bit.';
-                    showToast(msg, 'error');
-                }
+                notifyTtsRateLimit(err);
             } else {
                 console.warn('Chunk TTS failed:', err);
             }

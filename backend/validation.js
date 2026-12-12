@@ -1,6 +1,7 @@
 'use strict';
 
 const { z } = require('zod');
+const { isValidPushEndpoint } = require('./utils');
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid identifier.');
 const timeZone = z.string().trim().min(1).max(64).optional();
@@ -96,7 +97,9 @@ const reminderUpdate = z.object({
 }).refine((value) => Object.keys(value).length > 0, { message: 'No changes supplied.' });
 
 const pushSubscription = z.object({
-    endpoint: z.string().url().max(4000),
+    endpoint: z.string().url().max(4000).refine(isValidPushEndpoint, {
+        message: 'Push subscription endpoint must use HTTPS on an approved push service.'
+    }),
     expirationTime: z.number().nullable().optional(),
     keys: z.object({
         p256dh: z.string().min(1).max(1000),

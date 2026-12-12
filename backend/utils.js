@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const net = require('net');
 
 const positiveInteger = (value, fallback) => {
     const parsed = Number.parseInt(value, 10);
@@ -9,7 +10,32 @@ const positiveInteger = (value, fallback) => {
 
 const normalizeEmail = (email) => String(email || '').trim().toLowerCase();
 const hashValue = (value) => crypto.createHash('sha256').update(String(value)).digest('hex');
+const hmacSha256 = (secret, value) => crypto.createHmac('sha256', secret).update(String(value)).digest('hex');
 const hashOtp = (secret, email, code) => crypto.createHmac('sha256', secret).update(`${email}:${code}`).digest('hex');
+
+const isValidPushEndpoint = (rawUrl) => {
+    if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 4000) return false;
+    if (!/^https:\/\//i.test(rawUrl)) return false;
+    if (/[\s\u0000-\u001f\u007f]/.test(rawUrl)) return false;
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch (_) {
+        return false;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username !== '' || parsed.password !== '') return false;
+    if (parsed.port !== '') return false;
+    const authority = rawUrl.slice('https://'.length).split(/[/?#]/)[0];
+    if (!authority || authority.includes('@') || authority.includes(':')) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname || hostname.endsWith('.') || net.isIP(hostname) !== 0) return false;
+    if (hostname === 'fcm.googleapis.com' || hostname === 'web.push.apple.com') return true;
+    const subdomainLabel = '[a-z0-9](?:[a-z0-9-]*[a-z0-9])?';
+    const mozillaRegex = new RegExp(`^${subdomainLabel}(?:\\.${subdomainLabel})*\\.push\\.services\\.mozilla\\.com$`);
+    const windowsRegex = new RegExp(`^${subdomainLabel}(?:\\.${subdomainLabel})*\\.notify\\.windows\\.com$`);
+    return mozillaRegex.test(hostname) || windowsRegex.test(hostname);
+};
 
 const maskIdentifier = (value) => {
     if (!value) return '';
@@ -153,7 +179,9 @@ module.exports = {
     positiveInteger,
     normalizeEmail,
     hashValue,
+    hmacSha256,
     hashOtp,
+    isValidPushEndpoint,
     maskIdentifier,
     hashAdminPassword,
     verifyAdminPassword,

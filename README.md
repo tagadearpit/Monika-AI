@@ -215,13 +215,20 @@ LOGIN_NOTIFICATION_EMAILS=false
 
 ---
 
-## 🗣️ Text-to-Speech settings
+## 🗣️ Text-to-Speech & daily AI quota settings
 
 ```env
 TTS_RATE_LIMIT=30
+MAX_DAILY_MESSAGES=250
+MAX_DAILY_IMAGES=25
+MAX_DAILY_UTILITIES=30
+MAX_DAILY_TTS=300
 ```
 
-`TTS_RATE_LIMIT` sets the maximum TTS generation requests per 15 minutes per user.
+- `TTS_RATE_LIMIT` sets the maximum TTS generation requests per 15 minutes per user.
+- `MAX_DAILY_MESSAGES` and `MAX_DAILY_IMAGES` set the daily chat and image-attachment quotas per user (keyed by server `DEFAULT_TIME_ZONE`).
+- `MAX_DAILY_UTILITIES` sets the daily combined quota per user for AI utility endpoints (`/api/journal/generate` and `/api/reminders/parse`, default `30`).
+- `MAX_DAILY_TTS` sets the daily TTS request quota per user (`/api/tts`, default `300`).
 
 ---
 

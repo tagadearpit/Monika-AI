@@ -65,10 +65,15 @@ factSchema.index({ sessionId: 1, fact: 1 });
 const otpSchema = new mongoose.Schema({
     email: { type: String, unique: true, required: true },
     code: { type: String, required: true },
-    plainCode: { type: String, select: false, default: null },
     attempts: { type: Number, default: 0 },
     createdAt: { type: Date, default: Date.now, expires: 300 }
 }, { collection: 'otps' });
+
+const otpRateLimitSchema = new mongoose.Schema({
+    key: { type: String, unique: true, required: true },
+    count: { type: Number, default: 0 },
+    expiresAt: { type: Date, required: true, expires: 0 }
+}, { collection: 'otpratelimits' });
 
 const welcomeTrackSchema = new mongoose.Schema({
     email: { type: String, unique: true, required: true },
@@ -171,17 +176,30 @@ const usageDailySchema = new mongoose.Schema({
 }, { collection: 'usagedaily' });
 usageDailySchema.index({ userId: 1, dateKey: 1 }, { unique: true });
 
+const quotaUsageSchema = new mongoose.Schema({
+    userKey: { type: String, required: true },
+    dateKey: { type: String, required: true },
+    messageCount: { type: Number, default: 0 },
+    imageCount: { type: Number, default: 0 },
+    utilityCount: { type: Number, default: 0 },
+    ttsCount: { type: Number, default: 0 },
+    expiresAt: { type: Date, required: true, expires: 0 }
+}, { collection: 'quotausages' });
+quotaUsageSchema.index({ userKey: 1, dateKey: 1 }, { unique: true });
+
 module.exports = {
     LegacyChat: mongoose.model('LegacyChat', legacyChatSchema),
     Conversation: mongoose.model('Conversation', conversationSchema),
     Message: mongoose.model('Message', messageSchema),
     Fact: mongoose.model('Fact', factSchema),
     Otp: mongoose.model('Otp', otpSchema),
+    OtpRateLimit: mongoose.model('OtpRateLimit', otpRateLimitSchema),
     WelcomeTrack: mongoose.model('WelcomeTrack', welcomeTrackSchema),
     User: mongoose.model('User', userSchema),
     Session: mongoose.model('Session', sessionSchema),
     Reminder: mongoose.model('Reminder', reminderSchema),
     PushSubscription: mongoose.model('PushSubscription', pushSubscriptionSchema),
     AuditEvent: mongoose.model('AuditEvent', auditEventSchema),
-    UsageDaily: mongoose.model('UsageDaily', usageDailySchema)
+    UsageDaily: mongoose.model('UsageDaily', usageDailySchema),
+    QuotaUsage: mongoose.model('QuotaUsage', quotaUsageSchema)
 };
