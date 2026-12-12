@@ -25,7 +25,7 @@
     "google-auth-library": "^11.3.1",
     "helmet": "^8.2.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.11.4",
+    "mongoose": "^9.12.2",
     "nodemailer": "^10.0.10",
     "pdfkit": "^0.20.2",
     "web-push": "^3.6.7",

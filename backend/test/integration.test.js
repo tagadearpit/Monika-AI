@@ -17,19 +17,22 @@ const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const request = require('supertest');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { MongoMemoryServer, MongoMemoryReplSet } = require('mongodb-memory-server');
 const { app } = require('../server');
 const {
+    LegacyChat,
     Otp,
     OtpRateLimit,
     QuotaUsage,
     UsageDaily,
+    WelcomeTrack,
     User,
     Session,
     Conversation,
     Message,
     Fact,
     Reminder,
+    PushSubscription,
     AuditEvent
 } = require('../models');
 const { maskIdentifier, hmacSha256, dateKeyForTimeZone } = require('../utils');
@@ -39,7 +42,7 @@ const enabled = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 if (!enabled) {
     test('database integration suite', { skip: 'Set RUN_DB_INTEGRATION_TESTS=true and ensure the MongoDB test binary is available.' }, () => {});
 } else {
-
+test.describe('standalone MongoDB integration', () => {
 let mongo;
 let agent;
 let csrfToken;
@@ -487,5 +490,203 @@ test('real DB QuotaUsage enforces atomic parallel limits, handles duplicate-key 
         if (origMaxMsgs === undefined) delete process.env.MAX_DAILY_MESSAGES;
         else process.env.MAX_DAILY_MESSAGES = origMaxMsgs;
     }
+});
+});
+
+test.describe('replica set transaction integration', () => {
+    let replSet;
+    let txAgent;
+    let txCsrfToken;
+    let txToken;
+    const txUser = 'tx-delete@example.com';
+
+    const txHeaders = () => ({
+        Authorization: `Bearer ${txToken}`,
+        'X-CSRF-Token': txCsrfToken,
+        Origin: 'http://localhost:10000'
+    });
+
+    test.before(async () => {
+        replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
+        process.env.MONGO_URI = replSet.getUri();
+        await mongoose.connect(process.env.MONGO_URI);
+        await Promise.all([
+            LegacyChat.init(),
+            Conversation.init(),
+            Message.init(),
+            Fact.init(),
+            Otp.init(),
+            OtpRateLimit.init(),
+            WelcomeTrack.init(),
+            User.init(),
+            Session.init(),
+            Reminder.init(),
+            PushSubscription.init(),
+            AuditEvent.init(),
+            UsageDaily.init(),
+            QuotaUsage.init()
+        ]);
+
+        const session = await Session.create({
+            userId: txUser,
+            tokenHash: 'd'.repeat(64),
+            deviceName: 'ReplSet device',
+            browser: 'Node',
+            operatingSystem: 'Test',
+            createdAt: new Date(),
+            lastSeenAt: new Date(),
+            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+        });
+        await User.create({ sessionId: txUser });
+        txToken = jwt.sign(
+            { sub: txUser, sid: String(session._id), type: 'access' },
+            process.env.JWT_SECRET,
+            { algorithm: 'HS256', expiresIn: 900, issuer: 'monika-ai', audience: 'monika-web' }
+        );
+
+        txAgent = request.agent(app);
+        const config = await txAgent.get('/api/config').expect(200);
+        txCsrfToken = config.body.csrfToken;
+    });
+
+    test.after(async () => {
+        await mongoose.disconnect();
+        if (replSet) await replSet.stop();
+    });
+
+    test('/api/user/delete executes deletes sequentially inside a MongoDB transaction, deletes all user data, and retains QuotaUsage', async () => {
+        const hello = await mongoose.connection.db.admin().command({ hello: 1 });
+        assert.ok(hello.setName, 'Connected MongoDB instance must be an active replica set');
+
+        // Seed chat + QuotaUsage + UsageDaily via /ask
+        await txAgent
+            .post('/ask')
+            .set(txHeaders())
+            .send({ question: 'Transaction delete test', attachments: [] })
+            .expect(200);
+
+        // Seed all remaining user-owned collections + an unrelated user's data
+        await Promise.all([
+            LegacyChat.create({ sessionId: txUser, role: 'user', text: 'Legacy chat entry' }),
+            Fact.create({ sessionId: txUser, fact: 'Prefers ACID transactions' }),
+            Reminder.create({
+                userId: txUser,
+                text: 'Replset reminder',
+                dueAt: new Date(Date.now() + 60 * 60 * 1000),
+                timeZone: 'Asia/Kolkata'
+            }),
+            PushSubscription.create({
+                userId: txUser,
+                endpoint: 'https://fcm.googleapis.com/fcm/send/replset-token-1',
+                keys: { p256dh: 'p256dh-key', auth: 'auth-key' }
+            }),
+            AuditEvent.create({ userId: txUser, action: 'test.seeded' }),
+            WelcomeTrack.create({ email: txUser }),
+            Otp.create({ email: txUser, code: 'e'.repeat(64) }),
+            User.create({ sessionId: 'other-user@example.com' }),
+            Fact.create({ sessionId: 'other-user@example.com', fact: 'Should remain untouched' })
+        ]);
+
+        const expectedDateKey = dateKeyForTimeZone(process.env.DEFAULT_TIME_ZONE || 'Asia/Kolkata');
+        const expectedUserKey = hmacSha256(process.env.JWT_SECRET, txUser);
+        assert.equal((await QuotaUsage.findOne({ userKey: expectedUserKey, dateKey: expectedDateKey }).lean())?.messageCount, 1);
+
+        const origStartSession = mongoose.startSession.bind(mongoose);
+        const origStdoutWrite = process.stdout.write.bind(process.stdout);
+        const restores = [];
+        let txSession = null;
+        let withTransactionCalls = 0;
+        let activeDeletes = 0;
+        let maxConcurrentDeletes = 0;
+        const deleteSessions = [];
+        const deleteInTxFlags = [];
+        let fallbackWarningLogged = false;
+
+        mongoose.startSession = async (...args) => {
+            const s = await origStartSession(...args);
+            txSession = s;
+            const origWithTx = s.withTransaction.bind(s);
+            s.withTransaction = async (fn, ...rest) => {
+                withTransactionCalls += 1;
+                return origWithTx(fn, ...rest);
+            };
+            return s;
+        };
+
+        process.stdout.write = (chunk, encoding, callback) => {
+            if (String(chunk).includes('account_delete_transaction_unavailable')) {
+                fallbackWarningLogged = true;
+            }
+            return origStdoutWrite(chunk, encoding, callback);
+        };
+
+        const instrumentDelete = (model, method) => {
+            const orig = model[method].bind(model);
+            restores.push(() => { model[method] = orig; });
+            model[method] = async (filter, options) => {
+                activeDeletes += 1;
+                maxConcurrentDeletes = Math.max(maxConcurrentDeletes, activeDeletes);
+                deleteSessions.push(options?.session);
+                deleteInTxFlags.push(Boolean(options?.session?.inTransaction?.()));
+                await new Promise((r) => setTimeout(r, 2));
+                try {
+                    return await orig(filter, options);
+                } finally {
+                    activeDeletes -= 1;
+                }
+            };
+        };
+
+        instrumentDelete(Message, 'deleteMany');
+        instrumentDelete(Conversation, 'deleteMany');
+        instrumentDelete(LegacyChat, 'deleteMany');
+        instrumentDelete(Fact, 'deleteMany');
+        instrumentDelete(Reminder, 'deleteMany');
+        instrumentDelete(PushSubscription, 'deleteMany');
+        instrumentDelete(UsageDaily, 'deleteMany');
+        instrumentDelete(AuditEvent, 'deleteMany');
+        instrumentDelete(Session, 'deleteMany');
+        instrumentDelete(User, 'deleteOne');
+        instrumentDelete(WelcomeTrack, 'deleteOne');
+        instrumentDelete(Otp, 'deleteOne');
+
+        try {
+            await txAgent.post('/api/user/delete').set(txHeaders()).expect(200);
+        } finally {
+            mongoose.startSession = origStartSession;
+            process.stdout.write = origStdoutWrite;
+            for (const restore of restores) restore();
+        }
+
+        // Prove the real transaction path ran without fallback and deletes were strictly sequential
+        assert.equal(fallbackWarningLogged, false, 'Transaction must succeed on replica set without standalone fallback');
+        assert.equal(withTransactionCalls, 1, 'withTransaction must be invoked once');
+        assert.equal(deleteSessions.length, 12, 'All 12 collection deletes must run for an email user');
+        assert.equal(maxConcurrentDeletes, 1, 'Deletes inside transaction must run one at a time, not via Promise.all');
+        assert.ok(deleteSessions.every((s) => s && s === txSession), 'Every delete must use the transaction session');
+        assert.ok(deleteInTxFlags.every(Boolean), 'Every delete must execute while transaction is active');
+
+        // Prove all user data is deleted
+        assert.equal(await Message.countDocuments({ userId: txUser }), 0);
+        assert.equal(await Conversation.countDocuments({ userId: txUser }), 0);
+        assert.equal(await LegacyChat.countDocuments({ sessionId: txUser }), 0);
+        assert.equal(await Fact.countDocuments({ sessionId: txUser }), 0);
+        assert.equal(await Reminder.countDocuments({ userId: txUser }), 0);
+        assert.equal(await PushSubscription.countDocuments({ userId: txUser }), 0);
+        assert.equal(await UsageDaily.countDocuments({ userId: txUser }), 0);
+        assert.equal(await AuditEvent.countDocuments({ userId: txUser }), 0);
+        assert.equal(await Session.countDocuments({ userId: txUser }), 0);
+        assert.equal(await User.countDocuments({ sessionId: txUser }), 0);
+        assert.equal(await WelcomeTrack.countDocuments({ email: txUser }), 0);
+        assert.equal(await Otp.countDocuments({ email: txUser }), 0);
+
+        // Unrelated user data remains intact
+        assert.equal(await User.countDocuments({ sessionId: 'other-user@example.com' }), 1);
+        assert.equal(await Fact.countDocuments({ sessionId: 'other-user@example.com' }), 1);
+
+        // Prove QuotaUsage counter remains
+        const remainingQuota = await QuotaUsage.findOne({ userKey: expectedUserKey, dateKey: expectedDateKey }).lean();
+        assert.equal(remainingQuota?.messageCount, 1);
+    });
 });
 }

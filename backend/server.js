@@ -1215,7 +1215,7 @@ const extractMemoryInBackground = async (userId, question) => {
         });
         const fact = xss(String(result.text || '').trim(), { whiteList: {}, stripIgnoredTag: true }).slice(0, 500);
         if (!fact || fact.toUpperCase() === 'NONE') return;
-        
+
         const sensitivePattern = /(password|secret|api[_-]?key|token)|\b\d{13,19}\b|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/i;
         if (sensitivePattern.test(fact)) return;
 
@@ -1359,7 +1359,7 @@ const prepareAskContext = async (userId, payload) => {
             shouldStoreUserMessage
         };
     } catch (error) {
-        await refundChatQuota(quotaReservation).catch(() => {});
+        await refundChatQuota(quotaReservation).catch(() => { });
         throw error;
     }
 };
@@ -1942,10 +1942,10 @@ app.get('/api/search', authenticateToken, async (req, res) => {
 app.get('/api/conversations/:id/export', authenticateToken, async (req, res) => {
     const conversation = await getOwnedConversation(req.user.sessionId, req.params.id);
     if (!conversation) return res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND' });
-    
+
     const format = String(req.query.format || 'txt').toLowerCase();
     const fileBase = sanitizeFileName(conversation.title).replace(/\s+/g, '-').toLowerCase() || 'conversation';
-    
+
     const query = Message.find({ conversationId: conversation._id, userId: req.user.sessionId })
         .sort({ createdAt: 1 })
         .limit(5000);
@@ -1957,7 +1957,7 @@ app.get('/api/conversations/:id/export', authenticateToken, async (req, res) => 
         doc.pipe(res);
         doc.fontSize(20).text(conversation.title, { align: 'center' });
         doc.moveDown();
-        
+
         const cursor = query.cursor();
         for await (const message of cursor) {
             const label = message.role === 'model' ? 'Monika' : message.role === 'user' ? 'You' : 'System';
@@ -2168,7 +2168,7 @@ app.post('/api/ask/stream', verifyTrustedOrigin, authenticateToken, askLimiter, 
         return undefined;
     } catch (error) {
         if (context?.quotaReservation && !hasOutput && !disconnected) {
-            await refundChatQuota(context.quotaReservation).catch(() => {});
+            await refundChatQuota(context.quotaReservation).catch(() => { });
         }
         log('error', 'generation_failed', { requestId: req.requestId, message: error.message });
         recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: error.code || 'AI_PIPELINE_FAILED' });
@@ -2220,7 +2220,7 @@ app.post('/ask', verifyTrustedOrigin, authenticateToken, askLimiter, largeJsonPa
         });
     } catch (error) {
         if (context?.quotaReservation && !hasOutput) {
-            await refundChatQuota(context.quotaReservation).catch(() => {});
+            await refundChatQuota(context.quotaReservation).catch(() => { });
         }
         log('error', 'generation_failed', { requestId: req.requestId, message: error.message });
         recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: error.code || 'AI_PIPELINE_FAILED' });
@@ -2265,7 +2265,7 @@ app.post('/api/journal/generate', verifyTrustedOrigin, authenticateToken, askLim
         return res.json({ period: req.validatedBody.period, summary });
     } catch (error) {
         if (reservation && !hasOutput) {
-            await refundCounterQuota(reservation).catch(() => {});
+            await refundCounterQuota(reservation).catch(() => { });
         }
         if (error.status === 429) {
             return res.status(429).json({ error: error.message, code: error.code });
@@ -2317,7 +2317,7 @@ app.post('/api/tts', verifyTrustedOrigin, ttsIpLimiter, authenticateToken, ttsLi
             return res.status(429).json({ error: error.message, code: error.code });
         }
         if (reservation && !hasOutput) {
-            await refundCounterQuota(reservation).catch(() => {});
+            await refundCounterQuota(reservation).catch(() => { });
         }
         const isQuota = error.status === 429 || error.code === 429 || /RESOURCE_EXHAUSTED|429/i.test(error.message);
         if (isQuota) {
@@ -2414,7 +2414,7 @@ app.post('/api/reminders/parse', verifyTrustedOrigin, authenticateToken, askLimi
                 result = await generateContent(aiRequest, false);
             } catch (secondError) {
                 if (isAiBusy(secondError)) {
-                    await refundCounterQuota(reservation).catch(() => {});
+                    await refundCounterQuota(reservation).catch(() => { });
                     log('warn', 'reminder_parse_ai_busy', { requestId: req.requestId, message: secondError.message });
                     return res.status(503).json({ error: 'The assistant is busy. Please try again in a moment.', code: 'AI_BUSY' });
                 }
@@ -2424,7 +2424,7 @@ app.post('/api/reminders/parse', verifyTrustedOrigin, authenticateToken, askLimi
         if (String(result?.text || '').trim()) hasOutput = true;
     } catch (error) {
         if (reservation && !hasOutput) {
-            await refundCounterQuota(reservation).catch(() => {});
+            await refundCounterQuota(reservation).catch(() => { });
         }
         if (error.status === 429) {
             return res.status(429).json({ error: error.message, code: error.code });
@@ -2503,20 +2503,31 @@ app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req,
     const userId = req.user.sessionId;
     const performDelete = async (mongoSession = null) => {
         const options = mongoSession ? { session: mongoSession } : {};
-        await Promise.all([
-            Message.deleteMany({ userId }, options),
-            Conversation.deleteMany({ userId }, options),
-            LegacyChat.deleteMany({ sessionId: userId }, options),
-            Fact.deleteMany({ sessionId: userId }, options),
-            Reminder.deleteMany({ userId }, options),
-            PushSubscription.deleteMany({ userId }, options),
-            UsageDaily.deleteMany({ userId }, options),
-            AuditEvent.deleteMany({ userId }, options),
-            Session.deleteMany({ userId }, options),
-            User.deleteOne({ sessionId: userId }, options),
-            emailRegex.test(userId) ? WelcomeTrack.deleteOne({ email: normalizeEmail(userId) }, options) : Promise.resolve(),
-            emailRegex.test(userId) ? Otp.deleteOne({ email: normalizeEmail(userId) }, options) : Promise.resolve()
-        ]);
+        const operations = [
+            () => Message.deleteMany({ userId }, options),
+            () => Conversation.deleteMany({ userId }, options),
+            () => LegacyChat.deleteMany({ sessionId: userId }, options),
+            () => Fact.deleteMany({ sessionId: userId }, options),
+            () => Reminder.deleteMany({ userId }, options),
+            () => PushSubscription.deleteMany({ userId }, options),
+            () => UsageDaily.deleteMany({ userId }, options),
+            () => AuditEvent.deleteMany({ userId }, options),
+            () => Session.deleteMany({ userId }, options),
+            () => User.deleteOne({ sessionId: userId }, options),
+            ...(emailRegex.test(userId)
+                ? [
+                    () => WelcomeTrack.deleteOne({ email: normalizeEmail(userId) }, options),
+                    () => Otp.deleteOne({ email: normalizeEmail(userId) }, options)
+                ]
+                : [])
+        ];
+        if (mongoSession) {
+            for (const runDelete of operations) {
+                await runDelete();
+            }
+            return;
+        }
+        await Promise.all(operations.map((runDelete) => runDelete()));
     };
 
     const dbSession = await mongoose.startSession();
@@ -2967,7 +2978,7 @@ const shutdown = async (signal) => {
     log('info', 'shutdown_started', { signal });
     shuttingDown = true;
     clearInterval(reminderWorkerTimer);
-    if (reminderWorkerPromise) await reminderWorkerPromise.catch(() => {});
+    if (reminderWorkerPromise) await reminderWorkerPromise.catch(() => { });
     if (server) await new Promise((resolve) => server.close(resolve));
     await mongoose.connection.close(false);
 };
