@@ -4,6 +4,7 @@ const { z } = require('zod');
 const { isValidPushEndpoint } = require('./utils');
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid identifier.');
+const emailAddress = z.string().email().max(254);
 const timeZone = z.string().trim().min(1).max(64).optional();
 
 const attachment = z.object({
@@ -129,6 +130,7 @@ const ttsRequest = z.object({
 module.exports = {
     z,
     objectId,
+    emailAddress,
     ask,
     conversationCreate,
     conversationUpdate,

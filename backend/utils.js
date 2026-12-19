@@ -9,6 +9,21 @@ const positiveInteger = (value, fallback) => {
 };
 
 const normalizeEmail = (email) => String(email || '').trim().toLowerCase();
+const canonicalizeAccountKey = (value) => {
+    const trimmed = String(value || '').trim();
+    if (!trimmed.includes('@')) return trimmed;
+    const lower = trimmed.toLowerCase();
+    const atIndex = lower.lastIndexOf('@');
+    let local = lower.slice(0, atIndex);
+    let domain = lower.slice(atIndex + 1);
+    const plusIndex = local.indexOf('+');
+    if (plusIndex !== -1) local = local.slice(0, plusIndex);
+    if (domain === 'gmail.com' || domain === 'googlemail.com') {
+        domain = 'gmail.com';
+        local = local.replace(/\./g, '');
+    }
+    return `${local}@${domain}`;
+};
 const hashValue = (value) => crypto.createHash('sha256').update(String(value)).digest('hex');
 const hmacSha256 = (secret, value) => crypto.createHmac('sha256', secret).update(String(value)).digest('hex');
 const hashOtp = (secret, email, code) => crypto.createHmac('sha256', secret).update(`${email}:${code}`).digest('hex');
@@ -30,7 +45,7 @@ const isValidPushEndpoint = (rawUrl) => {
     if (!authority || authority.includes('@') || authority.includes(':')) return false;
     const hostname = parsed.hostname.toLowerCase();
     if (!hostname || hostname.endsWith('.') || net.isIP(hostname) !== 0) return false;
-    if (hostname === 'fcm.googleapis.com' || hostname === 'web.push.apple.com') return true;
+    if (hostname === 'fcm.googleapis.com' || hostname === 'jmt17.google.com' || hostname === 'web.push.apple.com') return true;
     const subdomainLabel = '[a-z0-9](?:[a-z0-9-]*[a-z0-9])?';
     const mozillaRegex = new RegExp(`^${subdomainLabel}(?:\\.${subdomainLabel})*\\.push\\.services\\.mozilla\\.com$`);
     const windowsRegex = new RegExp(`^${subdomainLabel}(?:\\.${subdomainLabel})*\\.notify\\.windows\\.com$`);
@@ -178,6 +193,7 @@ const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 module.exports = {
     positiveInteger,
     normalizeEmail,
+    canonicalizeAccountKey,
     hashValue,
     hmacSha256,
     hashOtp,

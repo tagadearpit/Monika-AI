@@ -67,6 +67,7 @@ const validators = require('./validation');
 const {
     positiveInteger,
     normalizeEmail,
+    canonicalizeAccountKey,
     hashValue,
     hmacSha256,
     hashOtp,
@@ -119,6 +120,11 @@ const MAX_DAILY_MESSAGES = positiveInteger(process.env.MAX_DAILY_MESSAGES, 250);
 const MAX_DAILY_IMAGES = positiveInteger(process.env.MAX_DAILY_IMAGES, 25);
 const MAX_DAILY_UTILITIES = positiveInteger(process.env.MAX_DAILY_UTILITIES, 30);
 const MAX_DAILY_TTS = positiveInteger(process.env.MAX_DAILY_TTS, 300);
+const MAX_MEMORIES_PER_USER = 100;
+const MAX_ACTIVE_REMINDERS_PER_USER = 100;
+const MAX_TOTAL_REMINDERS_PER_USER = 500;
+const MAX_CONVERSATIONS_PER_USER = 200;
+const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 10;
 const getMaxDailyMessages = () => positiveInteger(process.env.MAX_DAILY_MESSAGES, MAX_DAILY_MESSAGES);
 const getMaxDailyImages = () => positiveInteger(process.env.MAX_DAILY_IMAGES, MAX_DAILY_IMAGES);
 const getMaxDailyUtilities = () => positiveInteger(process.env.MAX_DAILY_UTILITIES, MAX_DAILY_UTILITIES);
@@ -416,6 +422,30 @@ const pushSubscribeLimiter = rateLimit(createLimiterOptions('rate_limit.push_sub
     windowMs: 15 * 60 * 1000,
     limit: 5,
     message: { error: 'Too many push subscription attempts. Try again later.', code: 'RATE_LIMITED' },
+    keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
+}));
+const pushRefreshLimiter = rateLimit(createLimiterOptions('rate_limit.push_refresh', {
+    windowMs: 15 * 60 * 1000,
+    limit: positiveInteger(process.env.PUSH_REFRESH_RATE_LIMIT, 30),
+    message: { error: 'Too many push refresh attempts. Try again later.', code: 'RATE_LIMITED' },
+    keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
+}));
+const dataWriteLimiter = rateLimit(createLimiterOptions('rate_limit.data_write', {
+    windowMs: 60 * 1000,
+    limit: positiveInteger(process.env.DATA_WRITE_RATE_LIMIT, 60),
+    message: { error: 'Too many requests. Please slow down and try again shortly.', code: 'RATE_LIMITED' },
+    keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
+}));
+const searchLimiter = rateLimit(createLimiterOptions('rate_limit.search', {
+    windowMs: 60 * 1000,
+    limit: positiveInteger(process.env.SEARCH_RATE_LIMIT, 60),
+    message: { error: 'Too many search requests. Please wait a moment and try again.', code: 'RATE_LIMITED' },
+    keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
+}));
+const exportLimiter = rateLimit(createLimiterOptions('rate_limit.export', {
+    windowMs: 15 * 60 * 1000,
+    limit: positiveInteger(process.env.EXPORT_RATE_LIMIT, 10),
+    message: { error: 'Too many export requests. Please try again later.', code: 'RATE_LIMITED' },
     keyGenerator: (req) => req.user?.sessionId || getClientIpHash(req, process.env.JWT_SECRET)
 }));
 const healthLimiter = rateLimit(createLimiterOptions(null, {
@@ -838,7 +868,7 @@ const getUserSettings = async (userId) => {
     return user.settings || {};
 };
 
-const quotaUserKey = (userId) => hmacSha256(process.env.JWT_SECRET, String(userId));
+const quotaUserKey = (userId) => hmacSha256(process.env.JWT_SECRET, canonicalizeAccountKey(userId));
 
 const ensureQuotaRecord = async (userKey, dateKey) => {
     const expiresAt = new Date(Date.now() + QUOTA_TTL_MS);
@@ -941,7 +971,7 @@ const refundCounterQuota = async ({ userKey, dateKey, field }) => {
 
 const consumeOtpRateLimit = async ({ scope, email, limit, windowMs }) => {
     const now = new Date();
-    const key = `${scope}:${hmacSha256(OTP_SECRET, email)}`;
+    const key = `${scope}:${hmacSha256(OTP_SECRET, canonicalizeAccountKey(email))}`;
     await OtpRateLimit.deleteOne({ key, expiresAt: mongoose.trusted({ $lte: now }) });
     const update = {
         $inc: { count: 1 },
@@ -1395,9 +1425,118 @@ const advanceRecurringReminder = async (reminder, deliveredAt = new Date()) => {
     await reminder.save();
 };
 
+const PUBLIC_ASK_ERROR_CODES = new Set([
+    'DAILY_MESSAGE_LIMIT',
+    'DAILY_IMAGE_LIMIT',
+    'CONVERSATION_NOT_FOUND',
+    'MESSAGE_NOT_FOUND',
+    'INVALID_ATTACHMENT',
+    'ATTACHMENT_TYPE_MISMATCH',
+    'ATTACHMENTS_TOO_LARGE'
+]);
+
+const toPublicAskError = (error) => {
+    if (error && PUBLIC_ASK_ERROR_CODES.has(error.code)) {
+        return {
+            status: error.status || 400,
+            code: error.code,
+            error: error.message
+        };
+    }
+    const rawStatus = Number(error?.status);
+    if (rawStatus === 429) {
+        return {
+            status: 429,
+            code: 'AI_PIPELINE_FAILED',
+            error: 'The assistant is currently busy. Please try again in a moment.'
+        };
+    }
+    if (rawStatus === 503) {
+        return {
+            status: 503,
+            code: 'AI_PIPELINE_FAILED',
+            error: 'The assistant is temporarily unavailable. Please try again in a moment.'
+        };
+    }
+    return {
+        status: 500,
+        code: 'AI_PIPELINE_FAILED',
+        error: 'Unable to generate a response right now. Please try again in a moment.'
+    };
+};
+
+const getDeliverableSubscriptionsForUser = async (userId, reminderId = null) => {
+    const subscriptions = await PushSubscription.find({ userId }).lean();
+    if (subscriptions.length === 0) return [];
+
+    const validCandidates = [];
+    for (const subscription of subscriptions) {
+        if (!isValidPushEndpoint(subscription.endpoint)) {
+            log('warn', 'push_invalid_endpoint_skipped', {
+                userId,
+                reminderId: reminderId ? String(reminderId) : undefined,
+                subscriptionId: String(subscription._id || '')
+            });
+            continue;
+        }
+        if (!subscription.authSessionId || !mongoose.isValidObjectId(subscription.authSessionId)) {
+            continue;
+        }
+        validCandidates.push(subscription);
+    }
+    if (validCandidates.length === 0) return [];
+
+    const sessionIds = [...new Set(validCandidates.map((sub) => String(sub.authSessionId)))]
+        .map((id) => new mongoose.Types.ObjectId(id));
+    const activeSessions = await Session.find({
+        _id: mongoose.trusted({ $in: sessionIds }),
+        userId,
+        revokedAt: null,
+        expiresAt: mongoose.trusted({ $gt: new Date() })
+    }).select('_id').lean();
+    const activeSessionIds = new Set(activeSessions.map((session) => String(session._id)));
+    return validCandidates.filter((sub) => activeSessionIds.has(String(sub.authSessionId)));
+};
+
+const getDeliverableUserIds = async (userIds, now = new Date()) => {
+    if (userIds.length === 0) return [];
+    const candidateSubs = await PushSubscription.find({
+        userId: mongoose.trusted({ $in: userIds }),
+        authSessionId: mongoose.trusted({ $ne: null })
+    }).select('userId endpoint authSessionId').lean();
+
+    const validSubs = candidateSubs.filter(
+        (sub) => isValidPushEndpoint(sub.endpoint) && sub.authSessionId && mongoose.isValidObjectId(sub.authSessionId)
+    );
+    if (validSubs.length === 0) return [];
+
+    const sessionIds = [...new Set(validSubs.map((sub) => String(sub.authSessionId)))]
+        .map((id) => new mongoose.Types.ObjectId(id));
+    const activeSessions = await Session.find({
+        _id: mongoose.trusted({ $in: sessionIds }),
+        revokedAt: null,
+        expiresAt: mongoose.trusted({ $gt: now })
+    }).select('_id userId').lean();
+    const activePairs = new Set(activeSessions.map((session) => `${session.userId}::${String(session._id)}`));
+
+    return [...new Set(
+        validSubs
+            .filter((sub) => activePairs.has(`${sub.userId}::${String(sub.authSessionId)}`))
+            .map((sub) => sub.userId)
+    )];
+};
+
 const deliverReminder = async (reminder) => {
-    const subscriptions = await PushSubscription.find({ userId: reminder.userId }).lean();
-    if (subscriptions.length === 0 || !pushConfigured) {
+    if (!pushConfigured) {
+        reminder.status = 'pending';
+        reminder.updatedAt = new Date();
+        reminder.lastError = 'No active push subscription is available.';
+        await reminder.save();
+        return false;
+    }
+
+    const subscriptions = await getDeliverableSubscriptionsForUser(reminder.userId, reminder._id);
+    if (subscriptions.length === 0) {
         reminder.status = 'pending';
         reminder.updatedAt = new Date();
         reminder.lastError = 'No active push subscription is available.';
@@ -1414,11 +1553,6 @@ const deliverReminder = async (reminder) => {
     });
 
     for (const subscription of subscriptions) {
-        if (!isValidPushEndpoint(subscription.endpoint)) {
-            await PushSubscription.deleteOne({ _id: subscription._id });
-            log('warn', 'push_invalid_endpoint_deleted', { reminderId: String(reminder._id) });
-            continue;
-        }
         try {
             await webPush.sendNotification({
                 endpoint: subscription.endpoint,
@@ -1472,17 +1606,25 @@ const runReminderWorker = async () => {
     }
     if (shuttingDown || !pushConfigured || mongoose.connection.readyState !== 1) return;
     try {
-        const staleClaimTime = new Date(Date.now() - 5 * 60 * 1000);
+        const now = new Date();
+        const staleClaimTime = new Date(now.getTime() - 5 * 60 * 1000);
         await Reminder.updateMany(
             { status: 'processing', updatedAt: mongoose.trusted({ $lt: staleClaimTime }) },
-            { $set: { status: 'pending', updatedAt: new Date(), lastError: 'Recovered after interrupted delivery.' } }
+            { $set: { status: 'pending', updatedAt: now, lastError: 'Recovered after interrupted delivery.' } }
         );
+        const dueUserIds = await Reminder.distinct('userId', {
+            status: 'pending',
+            dueAt: mongoose.trusted({ $lte: now })
+        });
+        const deliverableUserIds = await getDeliverableUserIds(dueUserIds, now);
+        if (deliverableUserIds.length === 0) return;
+
         const due = await Reminder.find({
             status: 'pending',
-            dueAt: mongoose.trusted({ $lte: new Date() })
-        }).sort({ dueAt: 1 }).limit(50).select('_id userId').lean();
+            dueAt: mongoose.trusted({ $lte: now }),
+            userId: mongoose.trusted({ $in: deliverableUserIds })
+        }).sort({ updatedAt: 1 }).limit(50).select('_id userId').lean();
         for (const candidate of due) {
-            if (!await PushSubscription.exists({ userId: candidate.userId })) continue;
             const reminder = await Reminder.findOneAndUpdate(
                 { _id: candidate._id, status: 'pending' },
                 { $set: { status: 'processing', updatedAt: new Date() } },
@@ -1609,7 +1751,7 @@ app.post('/api/auth/firebase', verifyTrustedOrigin, authLimiter, async (req, res
 
 app.post('/api/auth/send-otp', verifyTrustedOrigin, emailLimiter, async (req, res) => {
     const email = normalizeEmail(req.body.email);
-    if (!emailRegex.test(email) || email.length > 254) {
+    if (!validators.emailAddress.safeParse(email).success) {
         return res.status(400).json({ error: 'Invalid email address.', code: 'INVALID_EMAIL' });
     }
     if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
@@ -1658,7 +1800,7 @@ app.post('/api/auth/send-otp', verifyTrustedOrigin, emailLimiter, async (req, re
 app.post('/api/auth/verify-otp', verifyTrustedOrigin, authLimiter, async (req, res) => {
     const email = normalizeEmail(req.body.email);
     const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
-    if (!emailRegex.test(email) || !/^\d{6}$/.test(code)) {
+    if (!validators.emailAddress.safeParse(email).success || !/^\d{6}$/.test(code)) {
         return res.status(400).json({ error: 'Invalid verification payload.', code: 'INVALID_PAYLOAD' });
     }
     try {
@@ -1838,7 +1980,7 @@ app.get('/api/settings', authenticateToken, async (req, res) => {
     });
 });
 
-app.patch('/api/settings', verifyTrustedOrigin, authenticateToken, validateBody(validators.settingsUpdate), async (req, res) => {
+app.patch('/api/settings', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.settingsUpdate), async (req, res) => {
     const setValues = Object.fromEntries(
         Object.entries(req.validatedBody).map(([key, value]) => [`settings.${key}`, value])
     );
@@ -1860,7 +2002,14 @@ app.get('/api/conversations', authenticateToken, async (req, res) => {
     return res.json(conversations);
 });
 
-app.post('/api/conversations', verifyTrustedOrigin, authenticateToken, validateBody(validators.conversationCreate), async (req, res) => {
+app.post('/api/conversations', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.conversationCreate), async (req, res) => {
+    const conversationCount = await Conversation.countDocuments({ userId: req.user.sessionId });
+    if (conversationCount >= MAX_CONVERSATIONS_PER_USER) {
+        return res.status(409).json({
+            error: `You can have at most ${MAX_CONVERSATIONS_PER_USER} conversations. Delete an old conversation to create a new one.`,
+            code: 'LIMIT_REACHED'
+        });
+    }
     const conversation = await Conversation.create({
         userId: req.user.sessionId,
         title: req.validatedBody.title || 'New conversation'
@@ -1869,7 +2018,7 @@ app.post('/api/conversations', verifyTrustedOrigin, authenticateToken, validateB
     return res.status(201).json(conversation);
 });
 
-app.patch('/api/conversations/:id', verifyTrustedOrigin, authenticateToken, validateBody(validators.conversationUpdate), async (req, res) => {
+app.patch('/api/conversations/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.conversationUpdate), async (req, res) => {
     const conversation = await Conversation.findOneAndUpdate(
         { _id: req.params.id, userId: req.user.sessionId },
         { $set: { ...req.validatedBody, updatedAt: new Date() } },
@@ -1879,7 +2028,7 @@ app.patch('/api/conversations/:id', verifyTrustedOrigin, authenticateToken, vali
     return res.json(conversation);
 });
 
-app.delete('/api/conversations/:id', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.delete('/api/conversations/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const conversation = await getOwnedConversation(req.user.sessionId, req.params.id);
     if (!conversation) return res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND' });
     await Promise.all([
@@ -1890,7 +2039,7 @@ app.delete('/api/conversations/:id', verifyTrustedOrigin, authenticateToken, asy
     return res.status(204).send();
 });
 
-app.delete('/api/conversations', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.delete('/api/conversations', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const ids = await Conversation.find({ userId: req.user.sessionId }).distinct('_id');
     await Promise.all([
         Message.deleteMany({ userId: req.user.sessionId }),
@@ -1922,7 +2071,7 @@ app.get('/api/history', authenticateToken, async (req, res) => {
     return res.json(messages.reverse().map((item) => ({ role: item.role, text: item.content, timestamp: item.createdAt })));
 });
 
-app.get('/api/search', authenticateToken, async (req, res) => {
+app.get('/api/search', authenticateToken, searchLimiter, async (req, res) => {
     const query = String(req.query.q || '').trim().slice(0, 120);
     if (query.length < 2) return res.json([]);
     const regex = new RegExp(escapeRegExp(query), 'i');
@@ -1939,7 +2088,7 @@ app.get('/api/search', authenticateToken, async (req, res) => {
     return res.json(messages.map((item) => ({ ...item, conversationTitle: titles.get(String(item.conversationId)) || 'Conversation' })));
 });
 
-app.get('/api/conversations/:id/export', authenticateToken, async (req, res) => {
+app.get('/api/conversations/:id/export', authenticateToken, exportLimiter, async (req, res) => {
     const conversation = await getOwnedConversation(req.user.sessionId, req.params.id);
     if (!conversation) return res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND' });
 
@@ -1996,7 +2145,18 @@ app.get('/api/memories', authenticateToken, async (req, res) => {
     return res.json(memories);
 });
 
-app.post('/api/memories', verifyTrustedOrigin, authenticateToken, validateBody(validators.memoryCreate), async (req, res) => {
+app.post('/api/memories', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.memoryCreate), async (req, res) => {
+    const existing = await Fact.findOne({ sessionId: req.user.sessionId, fact: req.validatedBody.fact }).select('_id').lean();
+    if (existing) {
+        return res.status(409).json({ error: 'This memory already exists.', code: 'MEMORY_EXISTS' });
+    }
+    const memoryCount = await Fact.countDocuments({ sessionId: req.user.sessionId });
+    if (memoryCount >= MAX_MEMORIES_PER_USER) {
+        return res.status(409).json({
+            error: `You can save at most ${MAX_MEMORIES_PER_USER} memories. Delete one to add another.`,
+            code: 'LIMIT_REACHED'
+        });
+    }
     try {
         const memory = await Fact.create({
             sessionId: req.user.sessionId,
@@ -2012,7 +2172,7 @@ app.post('/api/memories', verifyTrustedOrigin, authenticateToken, validateBody(v
     }
 });
 
-app.patch('/api/memories/:id', verifyTrustedOrigin, authenticateToken, validateBody(validators.memoryUpdate), async (req, res) => {
+app.patch('/api/memories/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.memoryUpdate), async (req, res) => {
     const memory = await Fact.findOneAndUpdate(
         { _id: req.params.id, sessionId: req.user.sessionId },
         { $set: { ...req.validatedBody, source: 'manual', updatedAt: new Date() } },
@@ -2022,13 +2182,13 @@ app.patch('/api/memories/:id', verifyTrustedOrigin, authenticateToken, validateB
     return res.json(memory);
 });
 
-app.delete('/api/memories/:id', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.delete('/api/memories/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const result = await Fact.deleteOne({ _id: req.params.id, sessionId: req.user.sessionId });
     if (result.deletedCount === 0) return res.status(404).json({ error: 'Memory not found.', code: 'MEMORY_NOT_FOUND' });
     return res.status(204).send();
 });
 
-app.delete('/api/memories', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.delete('/api/memories', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     await Fact.deleteMany({ sessionId: req.user.sessionId });
     recordAudit('memory.all_cleared', req.user.sessionId, req);
     return res.status(204).send();
@@ -2046,7 +2206,7 @@ app.get('/api/sessions', authenticateToken, async (req, res) => {
     })));
 });
 
-app.delete('/api/sessions/:id', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.delete('/api/sessions/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid session identifier.', code: 'INVALID_ID' });
     const session = await Session.findOneAndUpdate(
         { _id: req.params.id, userId: req.user.sessionId, revokedAt: null },
@@ -2058,7 +2218,7 @@ app.delete('/api/sessions/:id', verifyTrustedOrigin, authenticateToken, async (r
     return res.json({ success: true, current: String(req.params.id) === String(req.user.authSessionId) });
 });
 
-app.post('/api/sessions/revoke-others', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.post('/api/sessions/revoke-others', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const result = await Session.updateMany(
         {
             userId: req.user.sessionId,
@@ -2071,7 +2231,7 @@ app.post('/api/sessions/revoke-others', verifyTrustedOrigin, authenticateToken, 
     return res.json({ success: true, revoked: result.modifiedCount });
 });
 
-app.post('/api/messages/:id/feedback', verifyTrustedOrigin, authenticateToken, validateBody(validators.feedback), async (req, res) => {
+app.post('/api/messages/:id/feedback', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.feedback), async (req, res) => {
     const update = {};
     if (req.validatedBody.reaction !== undefined) update['feedback.reaction'] = req.validatedBody.reaction;
     if (req.validatedBody.reportType !== undefined) update['feedback.reportType'] = req.validatedBody.reportType;
@@ -2170,12 +2330,13 @@ app.post('/api/ask/stream', verifyTrustedOrigin, askLimiter, authenticateToken, 
         if (context?.quotaReservation && !hasOutput && !disconnected) {
             await refundChatQuota(context.quotaReservation).catch(() => { });
         }
-        log('error', 'generation_failed', { requestId: req.requestId, message: error.message });
-        recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: error.code || 'AI_PIPELINE_FAILED' });
+        const publicError = toPublicAskError(error);
+        log('error', 'generation_failed', { requestId: req.requestId, status: error.status, code: error.code, message: error.message });
+        recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: publicError.code });
         sendSse(res, 'error', {
-            error: error.message || 'AI pipeline failure.',
-            code: error.code || 'AI_PIPELINE_FAILED',
-            status: error.status || 500
+            error: publicError.error,
+            code: publicError.code,
+            status: publicError.status
         });
         res.end();
         return undefined;
@@ -2222,11 +2383,12 @@ app.post('/ask', verifyTrustedOrigin, askLimiter, authenticateToken, largeJsonPa
         if (context?.quotaReservation && !hasOutput) {
             await refundChatQuota(context.quotaReservation).catch(() => { });
         }
-        log('error', 'generation_failed', { requestId: req.requestId, message: error.message });
-        recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: error.code || 'AI_PIPELINE_FAILED' });
-        return res.status(error.status || 500).json({
-            error: error.message || 'AI pipeline failure.',
-            code: error.code || 'AI_PIPELINE_FAILED'
+        const publicError = toPublicAskError(error);
+        log('error', 'generation_failed', { requestId: req.requestId, status: error.status, code: error.code, message: error.message });
+        recordAudit('ai.request_failed', req.user?.sessionId || null, req, { code: publicError.code });
+        return res.status(publicError.status).json({
+            error: publicError.error,
+            code: publicError.code
         });
     }
 });
@@ -2267,8 +2429,16 @@ app.post('/api/journal/generate', verifyTrustedOrigin, authenticateToken, askLim
         if (reservation && !hasOutput) {
             await refundCounterQuota(reservation).catch(() => { });
         }
-        if (error.status === 429) {
+        if (error.code === 'DAILY_UTILITY_LIMIT') {
             return res.status(429).json({ error: error.message, code: error.code });
+        }
+        const rawStatus = Number(error?.status);
+        if (rawStatus === 429 || rawStatus === 503) {
+            log('warn', 'journal_ai_busy', { requestId: req.requestId, status: rawStatus, message: error.message });
+            return res.status(503).json({
+                error: 'The assistant is busy. Please try again in a moment.',
+                code: 'AI_BUSY'
+            });
         }
         throw error;
     }
@@ -2367,10 +2537,29 @@ app.get('/api/reminders', authenticateToken, async (req, res) => {
     return res.json(reminders);
 });
 
-app.post('/api/reminders', verifyTrustedOrigin, authenticateToken, validateBody(validators.reminderCreate), async (req, res) => {
+app.post('/api/reminders', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.reminderCreate), async (req, res) => {
     const dueAt = new Date(req.validatedBody.dueAt);
     if (dueAt.getTime() < Date.now() - 60_000) {
         return res.status(400).json({ error: 'Reminder time must be in the future.', code: 'REMINDER_IN_PAST' });
+    }
+    const [totalCount, activeCount] = await Promise.all([
+        Reminder.countDocuments({ userId: req.user.sessionId }),
+        Reminder.countDocuments({
+            userId: req.user.sessionId,
+            status: mongoose.trusted({ $in: ['pending', 'processing'] })
+        })
+    ]);
+    if (totalCount >= MAX_TOTAL_REMINDERS_PER_USER) {
+        return res.status(409).json({
+            error: `You can have at most ${MAX_TOTAL_REMINDERS_PER_USER} reminders total. Delete an old reminder to add a new one.`,
+            code: 'LIMIT_REACHED'
+        });
+    }
+    if (activeCount >= MAX_ACTIVE_REMINDERS_PER_USER) {
+        return res.status(409).json({
+            error: `You can have at most ${MAX_ACTIVE_REMINDERS_PER_USER} active reminders. Cancel or delete one to add another.`,
+            code: 'LIMIT_REACHED'
+        });
     }
     const reminder = await Reminder.create({
         userId: req.user.sessionId,
@@ -2440,9 +2629,30 @@ app.post('/api/reminders/parse', verifyTrustedOrigin, authenticateToken, askLimi
     }
 });
 
-app.patch('/api/reminders/:id', verifyTrustedOrigin, authenticateToken, validateBody(validators.reminderUpdate), async (req, res) => {
+app.patch('/api/reminders/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, validateBody(validators.reminderUpdate), async (req, res) => {
     const update = { ...req.validatedBody, updatedAt: new Date() };
-    if (update.dueAt) update.dueAt = new Date(update.dueAt);
+    if (update.dueAt) {
+        update.dueAt = new Date(update.dueAt);
+        if (update.dueAt.getTime() < Date.now() - 60_000) {
+            return res.status(400).json({ error: 'Reminder time must be in the future.', code: 'REMINDER_IN_PAST' });
+        }
+    }
+    if (update.status === 'pending') {
+        const existingReminder = await Reminder.findOne({ _id: req.params.id, userId: req.user.sessionId }).select('_id status').lean();
+        if (!existingReminder) return res.status(404).json({ error: 'Reminder not found.', code: 'REMINDER_NOT_FOUND' });
+        if (existingReminder.status !== 'pending' && existingReminder.status !== 'processing') {
+            const activeCount = await Reminder.countDocuments({
+                userId: req.user.sessionId,
+                status: mongoose.trusted({ $in: ['pending', 'processing'] })
+            });
+            if (activeCount >= MAX_ACTIVE_REMINDERS_PER_USER) {
+                return res.status(409).json({
+                    error: `You can have at most ${MAX_ACTIVE_REMINDERS_PER_USER} active reminders. Cancel or delete one to reactivate this one.`,
+                    code: 'LIMIT_REACHED'
+                });
+            }
+        }
+    }
     const reminder = await Reminder.findOneAndUpdate(
         { _id: req.params.id, userId: req.user.sessionId },
         { $set: update },
@@ -2452,7 +2662,7 @@ app.patch('/api/reminders/:id', verifyTrustedOrigin, authenticateToken, validate
     return res.json(reminder);
 });
 
-app.delete('/api/reminders/:id', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.delete('/api/reminders/:id', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const result = await Reminder.deleteOne({ _id: req.params.id, userId: req.user.sessionId });
     if (result.deletedCount === 0) return res.status(404).json({ error: 'Reminder not found.', code: 'REMINDER_NOT_FOUND' });
     return res.status(204).send();
@@ -2485,21 +2695,58 @@ app.get('/api/push/public-key', authenticateToken, (req, res) => {
 
 app.post('/api/push/subscribe', verifyTrustedOrigin, authenticateToken, pushSubscribeLimiter, validateBody(validators.pushSubscription), async (req, res) => {
     if (!pushConfigured) return res.status(503).json({ error: 'Push notifications are not configured.', code: 'PUSH_NOT_CONFIGURED' });
+    const now = new Date();
     const subscription = await PushSubscription.findOneAndUpdate(
-        { endpoint: req.validatedBody.endpoint, userId: req.user.sessionId },
-        { $set: { ...req.validatedBody, userId: req.user.sessionId, lastUsedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+        { endpoint: req.validatedBody.endpoint },
+        {
+            $set: {
+                endpoint: req.validatedBody.endpoint,
+                expirationTime: req.validatedBody.expirationTime ?? null,
+                keys: req.validatedBody.keys,
+                userId: req.user.sessionId,
+                authSessionId: new mongoose.Types.ObjectId(req.user.authSessionId),
+                lastUsedAt: now
+            },
+            $setOnInsert: { createdAt: now }
+        },
         { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     );
+    const overflow = await PushSubscription.find({ userId: req.user.sessionId })
+        .sort({ lastUsedAt: -1, createdAt: -1, _id: -1 })
+        .skip(MAX_PUSH_SUBSCRIPTIONS_PER_USER)
+        .select('_id')
+        .lean();
+    if (overflow.length > 0) {
+        await PushSubscription.deleteMany({ _id: mongoose.trusted({ $in: overflow.map((item) => item._id) }) });
+    }
     return res.status(201).json({ success: true, id: String(subscription._id) });
 });
 
-app.delete('/api/push/subscribe', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.post('/api/push/refresh', verifyTrustedOrigin, authenticateToken, pushRefreshLimiter, validateBody(validators.pushSubscription), async (req, res) => {
+    if (!pushConfigured) return res.status(503).json({ error: 'Push notifications are not configured.', code: 'PUSH_NOT_CONFIGURED' });
+    const subscription = await PushSubscription.findOneAndUpdate(
+        { endpoint: req.validatedBody.endpoint, userId: req.user.sessionId },
+        {
+            $set: {
+                expirationTime: req.validatedBody.expirationTime ?? null,
+                keys: req.validatedBody.keys,
+                authSessionId: new mongoose.Types.ObjectId(req.user.authSessionId),
+                lastUsedAt: new Date()
+            }
+        },
+        { returnDocument: 'after' }
+    );
+    if (!subscription) return res.status(404).json({ error: 'Push subscription not found.', code: 'PUSH_SUBSCRIPTION_NOT_FOUND' });
+    return res.json({ success: true, id: String(subscription._id) });
+});
+
+app.delete('/api/push/subscribe', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const endpoint = String(req.body.endpoint || '').slice(0, 4000);
     if (endpoint) await PushSubscription.deleteOne({ endpoint, userId: req.user.sessionId });
     return res.status(204).send();
 });
 
-app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, async (req, res) => {
+app.post('/api/user/delete', verifyTrustedOrigin, authenticateToken, dataWriteLimiter, async (req, res) => {
     const userId = req.user.sessionId;
     const performDelete = async (mongoSession = null) => {
         const options = mongoSession ? { session: mongoSession } : {};
@@ -3014,6 +3261,7 @@ module.exports = {
     startServer,
     shutdown,
     deliverReminder,
+    runReminderWorker,
     adminFailedAttempts,
     pruneExpiredAdminAttempts,
     DUMMY_ADMIN_PASSWORD_HASH
