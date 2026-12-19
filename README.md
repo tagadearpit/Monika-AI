@@ -219,6 +219,10 @@ LOGIN_NOTIFICATION_EMAILS=false
 
 ```env
 TTS_RATE_LIMIT=30
+PUSH_REFRESH_RATE_LIMIT=30
+DATA_WRITE_RATE_LIMIT=60
+SEARCH_RATE_LIMIT=60
+EXPORT_RATE_LIMIT=10
 MAX_DAILY_MESSAGES=250
 MAX_DAILY_IMAGES=25
 MAX_DAILY_UTILITIES=30
@@ -226,6 +230,10 @@ MAX_DAILY_TTS=300
 ```
 
 - `TTS_RATE_LIMIT` sets the maximum TTS generation requests per 15 minutes per user.
+- `PUSH_REFRESH_RATE_LIMIT` sets the maximum `/api/push/refresh` requests per 15 minutes per user (default `30`).
+- `DATA_WRITE_RATE_LIMIT` sets the maximum per-user write requests per minute across settings, conversations, memories, reminders, sessions, feedback, push deletion, and account deletion (default `60`).
+- `SEARCH_RATE_LIMIT` sets the maximum `/api/search` requests per minute per user (default `60`).
+- `EXPORT_RATE_LIMIT` sets the maximum `/api/conversations/:id/export` requests per 15 minutes per user (default `10`).
 - `MAX_DAILY_MESSAGES` and `MAX_DAILY_IMAGES` set the daily chat and image-attachment quotas per user (keyed by server `DEFAULT_TIME_ZONE`).
 - `MAX_DAILY_UTILITIES` sets the daily combined quota per user for AI utility endpoints (`/api/journal/generate` and `/api/reminders/parse`, default `30`).
 - `MAX_DAILY_TTS` sets the daily TTS request quota per user (`/api/tts`, default `300`).

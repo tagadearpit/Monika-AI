@@ -17,8 +17,15 @@ const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const request = require('supertest');
+const webPush = require('web-push');
 const { MongoMemoryServer, MongoMemoryReplSet } = require('mongodb-memory-server');
-const { app } = require('../server');
+if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY || !process.env.VAPID_SUBJECT) {
+    const vapidKeys = webPush.generateVAPIDKeys();
+    process.env.VAPID_PUBLIC_KEY = vapidKeys.publicKey;
+    process.env.VAPID_PRIVATE_KEY = vapidKeys.privateKey;
+    process.env.VAPID_SUBJECT = 'mailto:integration-test@example.com';
+}
+const { app, deliverReminder, runReminderWorker } = require('../server');
 const {
     LegacyChat,
     Otp,
@@ -489,6 +496,243 @@ test('real DB QuotaUsage enforces atomic parallel limits, handles duplicate-key 
         QuotaUsage.updateOne = origQuotaUpdateOne;
         if (origMaxMsgs === undefined) delete process.env.MAX_DAILY_MESSAGES;
         else process.env.MAX_DAILY_MESSAGES = origMaxMsgs;
+    }
+});
+
+test('real DB reminder worker avoids starvation across no-push, invalid-endpoint, and failing reminders', async () => {
+    await Promise.all([Reminder.init(), PushSubscription.init(), Session.init()]);
+
+    const noPushUser = 'db-nopush@example.com';
+    const invalidSubUser = 'db-invalidsub@example.com';
+    const failUser = 'db-failuser@example.com';
+    const okUser = 'db-okuser@example.com';
+
+    const makeSession = async (uid, hashChar) => Session.create({
+        userId: uid,
+        tokenHash: hashChar.repeat(64),
+        deviceName: 'Reminder DB test',
+        browser: 'Node',
+        operatingSystem: 'Test',
+        createdAt: new Date(),
+        lastSeenAt: new Date(),
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+    });
+
+    const [invalidSession, failSession, okSession] = await Promise.all([
+        makeSession(invalidSubUser, '1'),
+        makeSession(failUser, '2'),
+        makeSession(okUser, '3')
+    ]);
+    await PushSubscription.insertMany([
+        {
+            userId: invalidSubUser,
+            authSessionId: invalidSession._id,
+            endpoint: 'http://127.0.0.1:8080/invalid-push',
+            keys: { p256dh: 'k', auth: 'a' }
+        },
+        {
+            userId: failUser,
+            authSessionId: failSession._id,
+            endpoint: 'https://fcm.googleapis.com/fcm/send/db-fail-forever',
+            keys: { p256dh: 'k', auth: 'a' }
+        },
+        {
+            userId: okUser,
+            authSessionId: okSession._id,
+            endpoint: 'https://jmt17.google.com/fcm/send/db-ok-user',
+            keys: { p256dh: 'k', auth: 'a' }
+        }
+    ]);
+
+    const origSend = webPush.sendNotification;
+    const sent = [];
+    webPush.sendNotification = async (sub) => {
+        sent.push(sub.endpoint);
+        if (sub.endpoint.includes('db-fail-forever')) {
+            const err = new Error('Upstream 500');
+            err.statusCode = 500;
+            throw err;
+        }
+    };
+
+    try {
+        const base = Date.now() - 2 * 60 * 60 * 1000;
+        const noPushDocs = Array.from({ length: 60 }, (_, i) => ({
+            userId: noPushUser,
+            text: `No push ${i}`,
+            dueAt: new Date(base + i * 1000),
+            timeZone: 'Asia/Kolkata',
+            updatedAt: new Date(base + i * 1000)
+        }));
+        await Reminder.insertMany([
+            ...noPushDocs,
+            {
+                userId: invalidSubUser,
+                text: 'Invalid endpoint reminder',
+                dueAt: new Date(base),
+                timeZone: 'Asia/Kolkata',
+                updatedAt: new Date(base)
+            }
+        ]);
+        const okRemA = await Reminder.create({
+            userId: okUser,
+            text: 'Deliver past no-push',
+            dueAt: new Date(base + 120_000),
+            timeZone: 'Asia/Kolkata',
+            updatedAt: new Date(base + 120_000)
+        });
+
+        await runReminderWorker();
+        assert.equal((await Reminder.findById(okRemA._id).lean())?.status, 'delivered');
+        assert.equal(await Reminder.countDocuments({ userId: noPushUser, status: 'pending', deliveryAttempts: 0 }), 60);
+        assert.equal(await PushSubscription.countDocuments({ userId: invalidSubUser }), 1, 'Invalid endpoint must not be deleted');
+        assert.equal((await Reminder.findOne({ userId: invalidSubUser }).lean())?.deliveryAttempts, 0);
+
+        // 60 permanently failing reminders older than okRemB -> okRemB delivered within 2 runs
+        await Reminder.insertMany(Array.from({ length: 60 }, (_, i) => ({
+            userId: failUser,
+            text: `Fail ${i}`,
+            dueAt: new Date(base + i * 1000),
+            timeZone: 'Asia/Kolkata',
+            updatedAt: new Date(base + i * 1000)
+        })));
+        const okRemB = await Reminder.create({
+            userId: okUser,
+            text: 'Deliver past 60 failing',
+            dueAt: new Date(base + 120_000),
+            timeZone: 'Asia/Kolkata',
+            updatedAt: new Date(base + 120_000)
+        });
+
+        await runReminderWorker();
+        await runReminderWorker();
+        assert.equal((await Reminder.findById(okRemB._id).lean())?.status, 'delivered');
+        assert.ok(sent.includes('https://jmt17.google.com/fcm/send/db-ok-user'));
+
+        // PATCH /api/reminders/:id rejects past dueAt on real DB
+        const patchToken = jwt.sign(
+            { sub: okUser, sid: String(okSession._id), type: 'access' },
+            process.env.JWT_SECRET,
+            { algorithm: 'HS256', expiresIn: 900, issuer: 'monika-ai', audience: 'monika-web' }
+        );
+        const pastRes = await agent
+            .patch(`/api/reminders/${okRemB._id}`)
+            .set({ Authorization: `Bearer ${patchToken}`, 'X-CSRF-Token': csrfToken, Origin: 'http://localhost:10000' })
+            .send({ dueAt: new Date(Date.now() - 10 * 60_000).toISOString() })
+            .expect(400);
+        assert.equal(pastRes.body.code, 'REMINDER_IN_PAST');
+    } finally {
+        webPush.sendNotification = origSend;
+        await Reminder.deleteMany({ userId: mongoose.trusted({ $in: [noPushUser, invalidSubUser, failUser, okUser] }) });
+        await PushSubscription.deleteMany({ userId: mongoose.trusted({ $in: [invalidSubUser, failUser, okUser] }) });
+        await Session.deleteMany({ userId: mongoose.trusted({ $in: [invalidSubUser, failUser, okUser] }) });
+    }
+});
+
+test('real DB push subscriptions enforce session ownership, refresh vs takeover, and 10-subscription cap', async () => {
+    await Promise.all([PushSubscription.init(), Session.init(), Reminder.init()]);
+
+    const userA = 'db-push-a@example.com';
+    const userB = 'db-push-b@example.com';
+    const makeToken = (sub, sid) => jwt.sign(
+        { sub, sid: String(sid), type: 'access' },
+        process.env.JWT_SECRET,
+        { algorithm: 'HS256', expiresIn: 900, issuer: 'monika-ai', audience: 'monika-web' }
+    );
+    const makeSess = (uid, ch) => Session.create({
+        userId: uid,
+        tokenHash: ch.repeat(64),
+        deviceName: 'Push DB',
+        browser: 'Node',
+        operatingSystem: 'Test',
+        createdAt: new Date(),
+        lastSeenAt: new Date(),
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
+    });
+
+    const [sessA1, sessA2, sessB1] = await Promise.all([
+        makeSess(userA, '4'),
+        makeSess(userA, '5'),
+        makeSess(userB, '6')
+    ]);
+    await Promise.all([
+        User.create({ sessionId: userA }),
+        User.create({ sessionId: userB })
+    ]);
+
+    const sharedEndpoint = 'https://fcm.googleapis.com/fcm/send/db-shared-endpoint';
+    const sharedPayload = { endpoint: sharedEndpoint, keys: { p256dh: 'p256dh-v1', auth: 'auth-v1' } };
+    const origSend = webPush.sendNotification;
+    const sent = [];
+    webPush.sendNotification = async (sub) => { sent.push(sub.endpoint); };
+
+    try {
+        // Seed 10 old subs for A so subscribing adds #11 and drops oldest
+        const base = Date.now() - 100_000;
+        await PushSubscription.insertMany(Array.from({ length: 10 }, (_, i) => ({
+            userId: userA,
+            authSessionId: sessA1._id,
+            endpoint: `https://fcm.googleapis.com/fcm/send/db-old-${i}`,
+            keys: { p256dh: 'k', auth: 'a' },
+            createdAt: new Date(base + i * 1000),
+            lastUsedAt: new Date(base + i * 1000)
+        })));
+
+        await agent
+            .post('/api/push/subscribe')
+            .set({ Authorization: `Bearer ${makeToken(userA, sessA1._id)}`, 'X-CSRF-Token': csrfToken, Origin: 'http://localhost:10000' })
+            .send(sharedPayload)
+            .expect(201);
+        assert.equal(await PushSubscription.countDocuments({ userId: userA }), 10);
+        assert.equal(await PushSubscription.findOne({ endpoint: 'https://fcm.googleapis.com/fcm/send/db-old-0' }).lean(), null);
+        assert.equal(String((await PushSubscription.findOne({ endpoint: sharedEndpoint }).lean())?.authSessionId), String(sessA1._id));
+
+        // Remove extra old subs so delivery checks target sharedEndpoint only
+        await PushSubscription.deleteMany({ userId: userA, endpoint: mongoose.trusted({ $ne: sharedEndpoint }) });
+
+        // Revoke sessA1 -> deliverReminder must send nothing
+        await Session.updateOne({ _id: sessA1._id }, { $set: { revokedAt: new Date() } });
+        const remA = await Reminder.create({
+            userId: userA,
+            text: 'After logout',
+            dueAt: new Date(Date.now() - 1000),
+            timeZone: 'Asia/Kolkata'
+        });
+        assert.equal(await deliverReminder(remA), false);
+        assert.equal(sent.length, 0);
+
+        // User A logs in on sessA2 and calls refresh -> sending resumes
+        await agent
+            .post('/api/push/refresh')
+            .set({ Authorization: `Bearer ${makeToken(userA, sessA2._id)}`, 'X-CSRF-Token': csrfToken, Origin: 'http://localhost:10000' })
+            .send(sharedPayload)
+            .expect(200);
+        assert.equal(await deliverReminder(remA), true);
+        assert.deepEqual(sent, [sharedEndpoint]);
+
+        // User B refresh on A's endpoint -> 404, A retains ownership
+        await agent
+            .post('/api/push/refresh')
+            .set({ Authorization: `Bearer ${makeToken(userB, sessB1._id)}`, 'X-CSRF-Token': csrfToken, Origin: 'http://localhost:10000' })
+            .send(sharedPayload)
+            .expect(404);
+        assert.equal((await PushSubscription.findOne({ endpoint: sharedEndpoint }).lean())?.userId, userA);
+
+        // User B subscribe on A's endpoint -> 201 takeover without E11000
+        await agent
+            .post('/api/push/subscribe')
+            .set({ Authorization: `Bearer ${makeToken(userB, sessB1._id)}`, 'X-CSRF-Token': csrfToken, Origin: 'http://localhost:10000' })
+            .send(sharedPayload)
+            .expect(201);
+        const takenOver = await PushSubscription.findOne({ endpoint: sharedEndpoint }).lean();
+        assert.equal(takenOver?.userId, userB);
+        assert.equal(String(takenOver?.authSessionId), String(sessB1._id));
+    } finally {
+        webPush.sendNotification = origSend;
+        await Reminder.deleteMany({ userId: mongoose.trusted({ $in: [userA, userB] }) });
+        await PushSubscription.deleteMany({ userId: mongoose.trusted({ $in: [userA, userB] }) });
+        await Session.deleteMany({ userId: mongoose.trusted({ $in: [userA, userB] }) });
+        await User.deleteMany({ sessionId: mongoose.trusted({ $in: [userA, userB] }) });
     }
 });
 });

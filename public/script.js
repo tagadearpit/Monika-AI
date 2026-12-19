@@ -241,6 +241,9 @@ function getCuteErrorMessage(error, context = 'general') {
     if (/payload too large|attachment|unsupported file|mime type|file size|\b413\b/.test(details)) {
         return 'That file was a little too much for me to open. Try a smaller supported file, please. 📎';
     }
+    if (status === 409 && (error?.code === 'LIMIT_REACHED' || error?.code === 'MEMORY_EXISTS') && typeof error?.message === 'string' && error.message) {
+        return error.message;
+    }
     if (context === 'reminder') {
         return 'I couldn’t understand that reminder. Try including a clear day and time, like “tomorrow at 8 PM.” 🔔';
     }
@@ -462,6 +465,7 @@ async function enterApplication() {
         addSystemMessage('Your session is active, but conversations could not be loaded. Check the network and reload.');
     }
     startReminderPolling();
+    refreshPushSubscriptionSilently();
     setSessionHint(true);
     appShell.hidden = false;
     finishBoot();
@@ -1165,7 +1169,10 @@ async function togglePin(conversation) {
 async function deleteConversation(conversation) {
     if (!confirm(`Delete “${conversation.title}” and all of its messages?`)) return;
     const response = await apiFetch(`${baseUrl}/api/conversations/${conversation._id}`, { method: 'DELETE' });
-    if (!response.ok && response.status !== 204) return alert('Unable to delete conversation.');
+    if (!response.ok && response.status !== 204) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Unable to delete conversation.');
+    }
     conversations = conversations.filter((item) => item._id !== conversation._id);
     if (currentConversationId === conversation._id) {
         if (conversations.length === 0) await createConversation();
@@ -1202,7 +1209,15 @@ conversationSearchInput.addEventListener('input', () => {
 
 async function runSearch(query) {
     const response = await apiFetch(`${baseUrl}/api/search?q=${encodeURIComponent(query)}`, { method: 'GET', cache: 'no-store' });
-    if (!response.ok) return;
+    if (!response.ok) {
+        if (response.status === 429) {
+            const data = await parseJsonSafely(response);
+            searchResults.innerHTML = '<div class="search-result-item"><div class="search-result-snippet"></div></div>';
+            searchResults.querySelector('.search-result-snippet').textContent = data.error || 'Too many search requests. Please wait a moment.';
+            searchResults.hidden = false;
+        }
+        return;
+    }
     const results = await response.json();
     searchResults.innerHTML = '';
     searchResults.hidden = false;
@@ -1610,7 +1625,10 @@ async function sendFeedback(messageId, reaction) {
     const response = await apiFetch(`${baseUrl}/api/messages/${messageId}/feedback`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reaction, comment: '' })
     });
-    if (!response.ok) return alert('Feedback could not be saved.');
+    if (!response.ok) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Feedback could not be saved.');
+    }
     const message = currentMessages.find((item) => item._id === messageId);
     if (message) message.feedback = await response.json();
     renderMessages();
@@ -1624,7 +1642,10 @@ async function reportMessage(message) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reportType: type, comment })
     });
-    if (!response.ok) return alert('Report could not be submitted.');
+    if (!response.ok) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Report could not be submitted.');
+    }
     addSystemMessage('Report submitted for administrator review.');
 }
 
@@ -2271,21 +2292,31 @@ async function editMemory(memory) {
     const response = await apiFetch(`${baseUrl}/api/memories/${memory._id}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fact })
     });
-    if (!response.ok) return alert('Unable to update memory.');
+    if (!response.ok) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Unable to update memory.');
+    }
     loadMemories();
 }
 
 async function deleteMemory(memory) {
     if (!confirm('Delete this memory?')) return;
     const response = await apiFetch(`${baseUrl}/api/memories/${memory._id}`, { method: 'DELETE' });
-    if (!response.ok && response.status !== 204) return alert('Unable to delete memory.');
+    if (!response.ok && response.status !== 204) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Unable to delete memory.');
+    }
     loadMemories();
 }
 
 $('clearMemoriesBtn').onclick = async () => {
     if (!confirm('Clear every saved memory?')) return;
     const response = await apiFetch(`${baseUrl}/api/memories`, { method: 'DELETE' });
-    if (response.ok || response.status === 204) loadMemories();
+    if (!response.ok && response.status !== 204) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Unable to clear memories.');
+    }
+    loadMemories();
 };
 
 async function loadSessions() {
@@ -2304,7 +2335,10 @@ async function loadSessions() {
 
 async function revokeSession(session) {
     const response = await apiFetch(`${baseUrl}/api/sessions/${session._id}`, { method: 'DELETE' });
-    if (!response.ok) return alert('Unable to revoke device.');
+    if (!response.ok) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Unable to revoke device.');
+    }
     loadSessions();
 }
 
@@ -2344,7 +2378,7 @@ async function createReminder(payload) {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
     });
     const data = await parseJsonSafely(response);
-    if (!response.ok) throw new Error(data.error || 'Unable to create reminder.');
+    if (!response.ok) throw createRequestError(response, data, 'Unable to create reminder.');
     return data;
 }
 
@@ -2382,7 +2416,11 @@ async function loadReminders() {
 
 async function deleteReminder(reminder) {
     const response = await apiFetch(`${baseUrl}/api/reminders/${reminder._id}`, { method: 'DELETE' });
-    if (response.ok || response.status === 204) loadReminders();
+    if (!response.ok && response.status !== 204) {
+        const data = await parseJsonSafely(response);
+        return alert(data.error || 'Unable to delete reminder.');
+    }
+    loadReminders();
 }
 
 $('enableNotificationsBtn').onclick = enablePushNotifications;
@@ -2391,6 +2429,22 @@ function urlBase64ToUint8Array(base64String) {
     const padding = '='.repeat((4 - base64String.length % 4) % 4);
     const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
     return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+}
+
+async function refreshPushSubscriptionSilently() {
+    try {
+        if (!appConfig.pushPublicKey) return;
+        if (!('Notification' in window) || Notification.permission !== 'granted') return;
+        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+        const registration = await navigator.serviceWorker.ready;
+        const subscription = await registration.pushManager.getSubscription();
+        if (!subscription) return;
+        await apiFetch(`${baseUrl}/api/push/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(subscription.toJSON())
+        });
+    } catch (_) { /* Silent best-effort refresh. */ }
 }
 
 async function enablePushNotifications() {

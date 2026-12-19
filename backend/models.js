@@ -146,6 +146,7 @@ reminderSchema.index({ userId: 1, dueAt: 1 });
 
 const pushSubscriptionSchema = new mongoose.Schema({
     userId: { type: String, required: true, index: true },
+    authSessionId: { type: mongoose.Schema.Types.ObjectId, default: null, index: true },
     endpoint: { type: String, required: true, unique: true },
     expirationTime: { type: Number, default: null },
     keys: {

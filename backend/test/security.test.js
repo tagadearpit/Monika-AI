@@ -1325,9 +1325,10 @@ test('Issue 7: 100kb default limit, 24mb only post-auth on /ask and /api/ask/str
 // ---------------------------------------------------------------------------
 // Issue 8: Push subscription SSRF allowlist validation & delivery-time re-check
 // ---------------------------------------------------------------------------
-test('Issue 8: push subscriptions accept only allowlisted HTTPS services and delete invalid stored subscriptions before sending', async () => {
+test('Issue 8: push subscriptions accept only allowlisted HTTPS services and skip invalid stored subscriptions without deleting them', async () => {
     const validEndpoints = [
         'https://fcm.googleapis.com/fcm/send/token123',
+        'https://jmt17.google.com/fcm/send/token123',
         'https://updates.push.services.mozilla.com/wpush/v2/token123',
         'https://wns2-bl2p.notify.windows.com/w/?token=abc',
         'https://web.push.apple.com/QToken123'
@@ -1353,6 +1354,8 @@ test('Issue 8: push subscriptions accept only allowlisted HTTPS services and del
         'https://[::1]/token123',
         'https://fcm.googleapis.com.evil.com/token123',
         'https://evil-fcm.googleapis.com/token123',
+        'https://sub.jmt17.google.com/fcm/send/token123',
+        'https://other.google.com/fcm/send/token123',
         'https://push.services.mozilla.com/wpush/v2/token123',
         'https://evilpush.services.mozilla.com/wpush/v2/token123',
         'https://notify.windows.com/w/?token=abc',
@@ -1368,14 +1371,16 @@ test('Issue 8: push subscriptions accept only allowlisted HTTPS services and del
         }), `Validator must reject invalid push endpoint: ${endpoint}`);
     }
 
-    // Delivery-time check deletes invalid stored subscription without calling webPush.sendNotification
+    // Delivery-time check skips invalid stored subscription (even with an active session) without calling webPush.sendNotification or deleting it
     const subId = new mongoose.Types.ObjectId();
+    const activeSessionId = new mongoose.Types.ObjectId();
     const deletedIds = [];
     let sendNotificationCalls = 0;
     const originals = {
         pushFind: PushSubscription.find,
         pushFindOneAndUpdate: PushSubscription.findOneAndUpdate,
         pushDeleteOne: PushSubscription.deleteOne,
+        sessionFind: Session.find,
         sendNotification: webPush.sendNotification,
         auditCreate: AuditEvent.create
     };
@@ -1384,9 +1389,15 @@ test('Issue 8: push subscriptions accept only allowlisted HTTPS services and del
         lean: async () => [{
             _id: subId,
             userId: 'victim@example.com',
+            authSessionId: activeSessionId,
             endpoint: 'http://169.254.169.254/latest/meta-data',
             keys: { p256dh: 'k', auth: 'a' }
         }]
+    });
+    Session.find = () => ({
+        select: () => ({
+            lean: async () => [{ _id: activeSessionId, userId: 'victim@example.com' }]
+        })
     });
     PushSubscription.findOneAndUpdate = async (filter, update) => ({ _id: new mongoose.Types.ObjectId(), ...filter, ...(update?.$set || {}) });
     PushSubscription.deleteOne = async (filter) => {
@@ -1433,11 +1444,13 @@ test('Issue 8: push subscriptions accept only allowlisted HTTPS services and del
         };
         await deliverReminder(fakeReminder);
         assert.equal(sendNotificationCalls, 0, 'Must never send push notification to invalid endpoint');
-        assert.deepEqual(deletedIds, [String(subId)], 'Must delete invalid stored subscription');
+        assert.deepEqual(deletedIds, [], 'Must skip invalid stored subscription without deleting it');
+        assert.equal(fakeReminder.deliveryAttempts, 0, 'Must not increment deliveryAttempts when nothing was sent');
     } finally {
         PushSubscription.find = originals.pushFind;
         PushSubscription.findOneAndUpdate = originals.pushFindOneAndUpdate;
         PushSubscription.deleteOne = originals.pushDeleteOne;
+        Session.find = originals.sessionFind;
         AuditEvent.create = originals.auditCreate;
         webPush.sendNotification = originals.sendNotification;
     }
