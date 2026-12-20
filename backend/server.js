@@ -249,7 +249,6 @@ app.use(helmet({
             defaultSrc: ["'self'"],
             scriptSrc: [
                 "'self'",
-                "'unsafe-inline'",
                 'https://accounts.google.com',
                 'https://www.gstatic.com',
                 'https://apis.google.com',

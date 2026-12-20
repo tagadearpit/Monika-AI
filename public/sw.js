@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'monika-shell-v3.0.2-20260803';
+const CACHE_NAME = 'monika-shell-v3.0.2-20261220';
 const APP_SHELL = [
     '/',
     '/index.html',
