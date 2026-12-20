@@ -1652,7 +1652,7 @@ const startReminderWorker = () => {
 };
 
 let globalMaintenanceMode = false;
-app.use('/api', (req, res, next) => {
+app.use(['/api', '/ask'], (req, res, next) => {
     if (globalMaintenanceMode && !req.path.startsWith('/admin') && req.path !== '/config' && req.path !== '/health') {
         return res.status(503).json({ error: 'The service is temporarily unavailable for maintenance.', code: 'MAINTENANCE_MODE' });
     }

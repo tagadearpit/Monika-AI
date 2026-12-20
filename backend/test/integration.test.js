@@ -735,6 +735,33 @@ test('real DB push subscriptions enforce session ownership, refresh vs takeover,
         await User.deleteMany({ sessionId: mongoose.trusted({ $in: [userA, userB] }) });
     }
 });
+
+test('maintenance mode blocks POST /ask with 503 MAINTENANCE_MODE', async () => {
+    let turnedOn = false;
+    try {
+        const enableRes = await request(app)
+            .post('/api/admin/maintenance')
+            .set({ Origin: 'http://localhost:10000', ...adminHeaders() })
+            .expect(200);
+        turnedOn = Boolean(enableRes.body.maintenanceMode);
+        assert.equal(turnedOn, true);
+
+        const blocked = await agent
+            .post('/ask')
+            .set(authHeaders())
+            .send({ question: 'Blocked during maintenance', attachments: [] })
+            .expect(503);
+        assert.equal(blocked.body.code, 'MAINTENANCE_MODE');
+    } finally {
+        if (turnedOn) {
+            const disableRes = await request(app)
+                .post('/api/admin/maintenance')
+                .set({ Origin: 'http://localhost:10000', ...adminHeaders() })
+                .expect(200);
+            assert.equal(disableRes.body.maintenanceMode, false);
+        }
+    }
+});
 });
 
 test.describe('replica set transaction integration', () => {
