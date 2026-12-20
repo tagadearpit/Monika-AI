@@ -2907,23 +2907,25 @@ app.post('/api/admin/login', verifyTrustedOrigin, adminLoginLimiter, validateBod
     return res.json({ success: true });
 });
 
-app.post('/api/admin/logout', verifyTrustedOrigin, adminLimiter, (req, res) => {
-    const token = req.cookies[ADMIN_COOKIE_NAME];
-    if (token) {
-        try {
-            // Only a genuine, unexpired admin token can add an entry. Forged cookies must never grow this map.
-            const payload = jwt.verify(token, process.env.JWT_SECRET, {
-                algorithms: ['HS256'],
-                issuer: ADMIN_TOKEN_ISSUER,
-                audience: ADMIN_TOKEN_AUDIENCE
-            });
-            if (payload.type === 'admin' && payload.role === 'admin-console' && typeof payload.jti === 'string' && payload.jti.length <= 64 && payload.exp) {
-                revokedAdminTokenIds.set(payload.jti, payload.exp);
-            }
-        } catch (_) {
-            // Expired or invalid token: nothing to revoke.
+// Adds the token's id to the revoked list, but only for a genuine, unexpired admin token.
+// Forged or empty cookies fail verification and change nothing.
+const revokeAdminToken = (token) => {
+    try {
+        const payload = jwt.verify(String(token || ''), process.env.JWT_SECRET, {
+            algorithms: ['HS256'],
+            issuer: ADMIN_TOKEN_ISSUER,
+            audience: ADMIN_TOKEN_AUDIENCE
+        });
+        if (payload.type === 'admin' && payload.role === 'admin-console' && typeof payload.jti === 'string' && payload.jti.length <= 64 && payload.exp) {
+            revokedAdminTokenIds.set(payload.jti, payload.exp);
         }
+    } catch (_) {
+        // Expired, missing or invalid token: nothing to revoke.
     }
+};
+
+app.post('/api/admin/logout', verifyTrustedOrigin, adminLimiter, (req, res) => {
+    revokeAdminToken(req.cookies[ADMIN_COOKIE_NAME]);
     clearAdminCookie(res);
     res.clearCookie(CSRF_COOKIE, { httpOnly: true, secure: isProduction, sameSite: 'lax', path: '/' });
     return res.json({ success: true });
