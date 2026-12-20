@@ -163,11 +163,7 @@ const parseUserAgent = (value) => {
     return { browser, operatingSystem, deviceName };
 };
 
-const getClientIp = (req) => {
-    const forwarded = req.get('x-forwarded-for');
-    if (forwarded) return forwarded.split(',')[0].trim();
-    return req.ip || req.socket?.remoteAddress || '';
-};
+const getClientIp = (req) => req.ip || req.socket?.remoteAddress || '';
 
 const getClientIpHash = (req, secret) => {
     const ip = getClientIp(req);
