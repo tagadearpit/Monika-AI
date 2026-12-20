@@ -649,21 +649,12 @@ async function loadSuspendedUsers() {
             const reasonAndDate = `${esc(u.suspensionReason || 'No reason given')} · Suspended ${esc(displayDate(u.suspendedAt))}`;
             return `<div class="suspended-user-item">
                 <div><strong>${identifier}</strong><small>${reasonAndDate}</small></div>
-                <button class="secondary-action-btn unsuspend-btn" data-user-id="${esc(u.sessionId || '')}" type="button">Unsuspend</button>
+                <button class="secondary-action-btn unsuspend-btn" type="button">Unsuspend</button>
             </div>`;
         }).join('');
         list.querySelectorAll('.unsuspend-btn').forEach((button) => {
-            button.addEventListener('click', async () => {
-                const userId = button.getAttribute('data-user-id');
-                if (!await confirmAction(`Unsuspend ${userId}?`)) return;
-                const result = await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/suspension`, {
-                    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ suspended: false, reason: '' })
-                });
-                if (!result.ok) return showAdminToast('Failed to unsuspend user.', 'error');
-                showAdminToast('User suspension removed.', 'success');
-                await Promise.all([loadSuspendedUsers(), loadPeople(), loadSessions(), loadAudit()]);
-                resetLiveRefreshTimer();
+            button.addEventListener('click', () => {
+                showAdminToast('Type the full email or phone number in the suspension form to unsuspend.', 'info');
             });
         });
     } catch (error) {

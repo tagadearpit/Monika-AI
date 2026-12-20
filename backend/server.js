@@ -73,6 +73,7 @@ const {
     hashOtp,
     isValidPushEndpoint,
     maskIdentifier,
+    withoutKeys,
     resolveTimeZone,
     getCurrentDateTime,
     parseUserAgent,
@@ -248,7 +249,6 @@ app.use(helmet({
             defaultSrc: ["'self'"],
             scriptSrc: [
                 "'self'",
-                "'unsafe-inline'",
                 'https://accounts.google.com',
                 'https://www.gstatic.com',
                 'https://apis.google.com',
@@ -547,6 +547,15 @@ const clearAdminCookie = (res) => {
     res.clearCookie(ADMIN_COOKIE_NAME, { httpOnly: true, secure: isProduction, sameSite: 'strict', path: '/' });
 };
 
+const revokedAdminTokenIds = new Map(); // jti -> expiry in unix seconds
+const pruneRevokedAdminTokens = () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of revokedAdminTokenIds) {
+        if (exp <= nowSeconds) revokedAdminTokenIds.delete(jti);
+    }
+};
+setInterval(pruneRevokedAdminTokens, 5 * 60 * 1000).unref();
+
 const signAdminToken = () => jwt.sign(
     { role: 'admin-console', type: 'admin' },
     process.env.JWT_SECRET,
@@ -554,7 +563,8 @@ const signAdminToken = () => jwt.sign(
         algorithm: 'HS256',
         expiresIn: ADMIN_SESSION_TTL_SECONDS,
         issuer: ADMIN_TOKEN_ISSUER,
-        audience: ADMIN_TOKEN_AUDIENCE
+        audience: ADMIN_TOKEN_AUDIENCE,
+        jwtid: crypto.randomUUID()
     }
 );
 
@@ -808,6 +818,9 @@ const requireAdminSession = (req, res, next) => {
             issuer: ADMIN_TOKEN_ISSUER,
             audience: ADMIN_TOKEN_AUDIENCE
         });
+        if (payload.jti && revokedAdminTokenIds.has(payload.jti)) {
+            return res.status(401).json({ error: 'Invalid admin session.', code: 'ADMIN_AUTH_INVALID' });
+        }
         if (payload.type !== 'admin' || payload.role !== 'admin-console') {
             return res.status(401).json({ error: 'Invalid admin session.', code: 'ADMIN_AUTH_INVALID' });
         }
@@ -1652,7 +1665,7 @@ const startReminderWorker = () => {
 };
 
 let globalMaintenanceMode = false;
-app.use('/api', (req, res, next) => {
+app.use(['/api', '/ask'], (req, res, next) => {
     if (globalMaintenanceMode && !req.path.startsWith('/admin') && req.path !== '/config' && req.path !== '/health') {
         return res.status(503).json({ error: 'The service is temporarily unavailable for maintenance.', code: 'MAINTENANCE_MODE' });
     }
@@ -2894,7 +2907,25 @@ app.post('/api/admin/login', verifyTrustedOrigin, adminLoginLimiter, validateBod
     return res.json({ success: true });
 });
 
+// Adds the token's id to the revoked list, but only for a genuine, unexpired admin token.
+// Forged or empty cookies fail verification and change nothing.
+const revokeAdminToken = (token) => {
+    try {
+        const payload = jwt.verify(String(token || ''), process.env.JWT_SECRET, {
+            algorithms: ['HS256'],
+            issuer: ADMIN_TOKEN_ISSUER,
+            audience: ADMIN_TOKEN_AUDIENCE
+        });
+        if (payload.type === 'admin' && payload.role === 'admin-console' && typeof payload.jti === 'string' && payload.jti.length <= 64 && payload.exp) {
+            revokedAdminTokenIds.set(payload.jti, payload.exp);
+        }
+    } catch (_) {
+        // Expired, missing or invalid token: nothing to revoke.
+    }
+};
+
 app.post('/api/admin/logout', verifyTrustedOrigin, adminLimiter, (req, res) => {
+    revokeAdminToken(req.cookies[ADMIN_COOKIE_NAME]);
     clearAdminCookie(res);
     res.clearCookie(CSRF_COOKIE, { httpOnly: true, secure: isProduction, sameSite: 'lax', path: '/' });
     return res.json({ success: true });
@@ -2990,7 +3021,7 @@ app.get('/api/admin/reports', adminLimiter, requireAdminSession, async (req, res
         .limit(100)
         .select('userId conversationId content feedback createdAt')
         .lean();
-    return res.json(reports.map(r => ({ ...r, userIdMasked: maskIdentifier(r.userId) })));
+    return res.json(reports.map((r) => ({ ...withoutKeys(r, ['userId']), userIdMasked: maskIdentifier(r.userId) })));
 });
 
 app.get('/api/admin/audit', adminLimiter, requireAdminSession, async (req, res) => {
@@ -3001,8 +3032,9 @@ app.get('/api/admin/audit', adminLimiter, requireAdminSession, async (req, res) 
         filter.action = AUDIT_CATEGORY_PREFIXES[category];
     }
     const events = await AuditEvent.find(filter).sort({ createdAt: -1 }).limit(200).lean();
-    return res.json(events.map(event => ({
-        ...event,
+    return res.json(events.map((event) => ({
+        ...withoutKeys(event, ['userId']),
+        metadata: withoutKeys(event.metadata, ['email', 'phone', 'uid', 'targetUserId']),
         identifierMasked: auditIdentifier(event),
         method: event.metadata?.method || null
     })));
@@ -3029,7 +3061,7 @@ app.get('/api/admin/sessions', adminLimiter, requireAdminSession, async (req, re
         .limit(100)
         .select('userId deviceName browser operatingSystem createdAt lastSeenAt lastIpHash')
         .lean();
-    return res.json(sessions.map(s => ({ ...s, userIdMasked: maskIdentifier(s.userId) })));
+    return res.json(sessions.map((s) => ({ ...withoutKeys(s, ['userId']), userIdMasked: maskIdentifier(s.userId) })));
 });
 
 app.delete('/api/admin/sessions/:sessionId', verifyTrustedOrigin, adminLimiter, requireAdminSession, async (req, res) => {
@@ -3050,7 +3082,7 @@ app.get('/api/admin/users/suspended', adminLimiter, requireAdminSession, async (
         .limit(100)
         .select('sessionId suspendedAt suspensionReason lastActive')
         .lean();
-    return res.json(users.map(u => ({ ...u, sessionIdMasked: maskIdentifier(u.sessionId) })));
+    return res.json(users.map((u) => ({ ...withoutKeys(u, ['sessionId']), sessionIdMasked: maskIdentifier(u.sessionId) })));
 });
 
 
@@ -3071,9 +3103,14 @@ app.get('/api/admin/search', adminLimiter, requireAdminSession, async (req, res)
         return [];
     });
     const response = {
-        users: usersRaw.map(u => ({ ...u, sessionIdMasked: maskIdentifier(u.sessionId) })),
-        auditEvents: auditEventsRaw.map(a => ({ ...a, identifierMasked: auditIdentifier(a), method: a.metadata?.method || null })),
-        reports: reportsRaw.map(r => ({ ...r, userIdMasked: maskIdentifier(r.userId) }))
+        users: usersRaw.map((u) => ({ ...withoutKeys(u, ['sessionId']), sessionIdMasked: maskIdentifier(u.sessionId) })),
+        auditEvents: auditEventsRaw.map((a) => ({
+            ...withoutKeys(a, ['userId']),
+            metadata: withoutKeys(a.metadata, ['email', 'phone', 'uid', 'targetUserId']),
+            identifierMasked: auditIdentifier(a),
+            method: a.metadata?.method || null
+        })),
+        reports: reportsRaw.map((r) => ({ ...withoutKeys(r, ['userId']), userIdMasked: maskIdentifier(r.userId) }))
     };
     if (failedSections.length > 0) {
         response.partial = true;
