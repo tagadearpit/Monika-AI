@@ -73,6 +73,7 @@ const {
     hashOtp,
     isValidPushEndpoint,
     maskIdentifier,
+    withoutKeys,
     resolveTimeZone,
     getCurrentDateTime,
     parseUserAgent,
@@ -2990,7 +2991,7 @@ app.get('/api/admin/reports', adminLimiter, requireAdminSession, async (req, res
         .limit(100)
         .select('userId conversationId content feedback createdAt')
         .lean();
-    return res.json(reports.map(r => ({ ...r, userIdMasked: maskIdentifier(r.userId) })));
+    return res.json(reports.map((r) => ({ ...withoutKeys(r, ['userId']), userIdMasked: maskIdentifier(r.userId) })));
 });
 
 app.get('/api/admin/audit', adminLimiter, requireAdminSession, async (req, res) => {
@@ -3001,8 +3002,9 @@ app.get('/api/admin/audit', adminLimiter, requireAdminSession, async (req, res) 
         filter.action = AUDIT_CATEGORY_PREFIXES[category];
     }
     const events = await AuditEvent.find(filter).sort({ createdAt: -1 }).limit(200).lean();
-    return res.json(events.map(event => ({
-        ...event,
+    return res.json(events.map((event) => ({
+        ...withoutKeys(event, ['userId']),
+        metadata: withoutKeys(event.metadata, ['email', 'phone', 'uid', 'targetUserId']),
         identifierMasked: auditIdentifier(event),
         method: event.metadata?.method || null
     })));
@@ -3029,7 +3031,7 @@ app.get('/api/admin/sessions', adminLimiter, requireAdminSession, async (req, re
         .limit(100)
         .select('userId deviceName browser operatingSystem createdAt lastSeenAt lastIpHash')
         .lean();
-    return res.json(sessions.map(s => ({ ...s, userIdMasked: maskIdentifier(s.userId) })));
+    return res.json(sessions.map((s) => ({ ...withoutKeys(s, ['userId']), userIdMasked: maskIdentifier(s.userId) })));
 });
 
 app.delete('/api/admin/sessions/:sessionId', verifyTrustedOrigin, adminLimiter, requireAdminSession, async (req, res) => {
@@ -3050,7 +3052,7 @@ app.get('/api/admin/users/suspended', adminLimiter, requireAdminSession, async (
         .limit(100)
         .select('sessionId suspendedAt suspensionReason lastActive')
         .lean();
-    return res.json(users.map(u => ({ ...u, sessionIdMasked: maskIdentifier(u.sessionId) })));
+    return res.json(users.map((u) => ({ ...withoutKeys(u, ['sessionId']), sessionIdMasked: maskIdentifier(u.sessionId) })));
 });
 
 
@@ -3071,9 +3073,14 @@ app.get('/api/admin/search', adminLimiter, requireAdminSession, async (req, res)
         return [];
     });
     const response = {
-        users: usersRaw.map(u => ({ ...u, sessionIdMasked: maskIdentifier(u.sessionId) })),
-        auditEvents: auditEventsRaw.map(a => ({ ...a, identifierMasked: auditIdentifier(a), method: a.metadata?.method || null })),
-        reports: reportsRaw.map(r => ({ ...r, userIdMasked: maskIdentifier(r.userId) }))
+        users: usersRaw.map((u) => ({ ...withoutKeys(u, ['sessionId']), sessionIdMasked: maskIdentifier(u.sessionId) })),
+        auditEvents: auditEventsRaw.map((a) => ({
+            ...withoutKeys(a, ['userId']),
+            metadata: withoutKeys(a.metadata, ['email', 'phone', 'uid', 'targetUserId']),
+            identifierMasked: auditIdentifier(a),
+            method: a.metadata?.method || null
+        })),
+        reports: reportsRaw.map((r) => ({ ...withoutKeys(r, ['userId']), userIdMasked: maskIdentifier(r.userId) }))
     };
     if (failedSections.length > 0) {
         response.partial = true;

@@ -197,6 +197,8 @@ const estimateTokens = (inputCharacters, outputCharacters) => Math.ceil((inputCh
 
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
+const withoutKeys = (doc, keys) => Object.fromEntries(Object.entries(doc || {}).filter(([key]) => !keys.includes(key)));
+
 module.exports = {
     positiveInteger,
     normalizeEmail,
@@ -218,5 +220,6 @@ module.exports = {
     approximateBase64Bytes,
     dateKeyForTimeZone,
     estimateTokens,
-    clamp
+    clamp,
+    withoutKeys
 };

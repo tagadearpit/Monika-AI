@@ -422,7 +422,7 @@ test('admin.js escapes all server-derived data in innerHTML templates without un
     assert.ok(source.includes('${esc(report.content || \'\')}'), 'report.content must be passed through esc()');
     assert.ok(source.includes('${esc(identifier)}'), 'identifier in live feed must be passed through esc()');
     assert.ok(source.includes('${esc(s._id || \'\')}'), 'data-session-id attribute must be passed through esc()');
-    assert.ok(source.includes('${esc(u.sessionId || \'\')}'), 'data-user-id attribute must be passed through esc()');
+    assert.ok(!source.includes('data-user-id='), 'admin.js must not embed raw user identifiers in data-user-id');
 
     // 3. Verify that all templates in admin.js sanitize attack payloads
     const payload = '<iframe srcdoc="<script>parent.x=1</script>">broken</iframe>';

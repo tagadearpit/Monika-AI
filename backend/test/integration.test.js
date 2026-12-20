@@ -762,6 +762,63 @@ test('maintenance mode blocks POST /ask with 503 MAINTENANCE_MODE', async () => 
         }
     }
 });
+
+test('admin endpoints omit raw userId, sessionId, email, phone, and uid keys', async () => {
+    const forbiddenKeys = new Set(['userId', 'sessionId', 'email', 'phone', 'uid', 'targetUserId']);
+    const collectForbidden = (value, path = '$', found = []) => {
+        if (!value || typeof value !== 'object') return found;
+        if (Array.isArray(value)) {
+            value.forEach((item, index) => collectForbidden(item, `${path}[${index}]`, found));
+            return found;
+        }
+        for (const [key, nested] of Object.entries(value)) {
+            if (forbiddenKeys.has(key)) found.push(`${path}.${key}`);
+            collectForbidden(nested, `${path}.${key}`, found);
+        }
+        return found;
+    };
+
+    const suspendedUser = 'suspended-mask-test@example.com';
+    const conv = await Conversation.create({ userId, title: 'Mask test' });
+    const reportedMsg = await Message.create({
+        conversationId: conv._id,
+        userId,
+        role: 'model',
+        content: 'Report mask test',
+        feedback: { reportType: 'other', comment: 'check', updatedAt: new Date() }
+    });
+    const audit = await AuditEvent.create({
+        userId,
+        action: 'auth.test_mask',
+        metadata: { email: userId, phone: '+919876543210', uid: 'uid-123', targetUserId: userId, method: 'email' }
+    });
+    await User.create({
+        sessionId: suspendedUser,
+        suspendedAt: new Date(),
+        suspensionReason: 'Test suspension'
+    });
+
+    try {
+        for (const route of [
+            '/api/admin/reports',
+            '/api/admin/sessions',
+            '/api/admin/audit',
+            '/api/admin/users/suspended',
+            '/api/admin/search?q=admin'
+        ]) {
+            const res = await request(app).get(route).set(adminHeaders()).expect(200);
+            const leaks = collectForbidden(res.body);
+            assert.deepEqual(leaks, [], `${route} returned unexpected raw identifier keys: ${leaks.join(', ')}`);
+        }
+    } finally {
+        await Promise.all([
+            Message.deleteOne({ _id: reportedMsg._id }),
+            Conversation.deleteOne({ _id: conv._id }),
+            AuditEvent.deleteOne({ _id: audit._id }),
+            User.deleteOne({ sessionId: suspendedUser })
+        ]);
+    }
+});
 });
 
 test.describe('replica set transaction integration', () => {
