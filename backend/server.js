@@ -548,6 +548,15 @@ const clearAdminCookie = (res) => {
     res.clearCookie(ADMIN_COOKIE_NAME, { httpOnly: true, secure: isProduction, sameSite: 'strict', path: '/' });
 };
 
+const revokedAdminTokenIds = new Map(); // jti -> expiry in unix seconds
+const pruneRevokedAdminTokens = () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of revokedAdminTokenIds) {
+        if (exp <= nowSeconds) revokedAdminTokenIds.delete(jti);
+    }
+};
+setInterval(pruneRevokedAdminTokens, 5 * 60 * 1000).unref();
+
 const signAdminToken = () => jwt.sign(
     { role: 'admin-console', type: 'admin' },
     process.env.JWT_SECRET,
@@ -555,7 +564,8 @@ const signAdminToken = () => jwt.sign(
         algorithm: 'HS256',
         expiresIn: ADMIN_SESSION_TTL_SECONDS,
         issuer: ADMIN_TOKEN_ISSUER,
-        audience: ADMIN_TOKEN_AUDIENCE
+        audience: ADMIN_TOKEN_AUDIENCE,
+        jwtid: crypto.randomUUID()
     }
 );
 
@@ -809,6 +819,9 @@ const requireAdminSession = (req, res, next) => {
             issuer: ADMIN_TOKEN_ISSUER,
             audience: ADMIN_TOKEN_AUDIENCE
         });
+        if (payload.jti && revokedAdminTokenIds.has(payload.jti)) {
+            return res.status(401).json({ error: 'Invalid admin session.', code: 'ADMIN_AUTH_INVALID' });
+        }
         if (payload.type !== 'admin' || payload.role !== 'admin-console') {
             return res.status(401).json({ error: 'Invalid admin session.', code: 'ADMIN_AUTH_INVALID' });
         }
@@ -2896,6 +2909,9 @@ app.post('/api/admin/login', verifyTrustedOrigin, adminLoginLimiter, validateBod
 });
 
 app.post('/api/admin/logout', verifyTrustedOrigin, adminLimiter, (req, res) => {
+    const token = req.cookies[ADMIN_COOKIE_NAME];
+    const payload = token ? jwt.decode(token) : null;
+    if (payload?.jti && payload.exp) revokedAdminTokenIds.set(payload.jti, payload.exp);
     clearAdminCookie(res);
     res.clearCookie(CSRF_COOKIE, { httpOnly: true, secure: isProduction, sameSite: 'lax', path: '/' });
     return res.json({ success: true });

@@ -42,7 +42,7 @@ const {
     PushSubscription,
     AuditEvent
 } = require('../models');
-const { maskIdentifier, hmacSha256, dateKeyForTimeZone } = require('../utils');
+const { maskIdentifier, hmacSha256, dateKeyForTimeZone, hashAdminPassword } = require('../utils');
 
 const enabled = process.env.RUN_DB_INTEGRATION_TESTS === 'true';
 
@@ -739,9 +739,9 @@ test('real DB push subscriptions enforce session ownership, refresh vs takeover,
 test('maintenance mode blocks POST /ask with 503 MAINTENANCE_MODE', async () => {
     let turnedOn = false;
     try {
-        const enableRes = await request(app)
+        const enableRes = await agent
             .post('/api/admin/maintenance')
-            .set({ Origin: 'http://localhost:10000', ...adminHeaders() })
+            .set({ Origin: 'http://localhost:10000', 'X-CSRF-Token': csrfToken, ...adminHeaders() })
             .expect(200);
         turnedOn = Boolean(enableRes.body.maintenanceMode);
         assert.equal(turnedOn, true);
@@ -754,9 +754,9 @@ test('maintenance mode blocks POST /ask with 503 MAINTENANCE_MODE', async () => 
         assert.equal(blocked.body.code, 'MAINTENANCE_MODE');
     } finally {
         if (turnedOn) {
-            const disableRes = await request(app)
+            const disableRes = await agent
                 .post('/api/admin/maintenance')
-                .set({ Origin: 'http://localhost:10000', ...adminHeaders() })
+                .set({ Origin: 'http://localhost:10000', 'X-CSRF-Token': csrfToken, ...adminHeaders() })
                 .expect(200);
             assert.equal(disableRes.body.maintenanceMode, false);
         }
@@ -817,6 +817,51 @@ test('admin endpoints omit raw userId, sessionId, email, phone, and uid keys', a
             AuditEvent.deleteOne({ _id: audit._id }),
             User.deleteOne({ sessionId: suspendedUser })
         ]);
+    }
+});
+
+test('admin logout invalidates the previously issued admin session cookie', async () => {
+    const origEmail = process.env.ADMIN_CONSOLE_EMAIL;
+    const origHash = process.env.ADMIN_CONSOLE_PASSWORD_HASH;
+    const adminEmail = 'logout-test-admin@example.com';
+    const adminPassword = 'StrongAdminLogoutPassword123!';
+    process.env.ADMIN_CONSOLE_EMAIL = adminEmail;
+    process.env.ADMIN_CONSOLE_PASSWORD_HASH = hashAdminPassword(adminPassword);
+
+    try {
+        const loginAgent = request.agent(app);
+        const cfg = await loginAgent.get('/api/config').expect(200);
+        const loginRes = await loginAgent
+            .post('/api/admin/login')
+            .set('Origin', 'http://localhost:10000')
+            .set('X-CSRF-Token', cfg.body.csrfToken)
+            .send({ email: adminEmail, password: adminPassword })
+            .expect(200);
+        const adminCookie = (loginRes.headers['set-cookie'] || [])
+            .find((c) => c.startsWith('monika_admin='));
+        assert.ok(adminCookie, 'Login must issue monika_admin cookie');
+        const cookieHeader = adminCookie.split(';')[0];
+
+        await request(app)
+            .get('/api/admin/session')
+            .set('Cookie', cookieHeader)
+            .expect(200);
+
+        await loginAgent
+            .post('/api/admin/logout')
+            .set('Origin', 'http://localhost:10000')
+            .set('X-CSRF-Token', cfg.body.csrfToken)
+            .expect(200);
+
+        await request(app)
+            .get('/api/admin/session')
+            .set('Cookie', cookieHeader)
+            .expect(401);
+    } finally {
+        if (origEmail === undefined) delete process.env.ADMIN_CONSOLE_EMAIL;
+        else process.env.ADMIN_CONSOLE_EMAIL = origEmail;
+        if (origHash === undefined) delete process.env.ADMIN_CONSOLE_PASSWORD_HASH;
+        else process.env.ADMIN_CONSOLE_PASSWORD_HASH = origHash;
     }
 });
 });
