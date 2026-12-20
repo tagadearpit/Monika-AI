@@ -1359,7 +1359,10 @@ test('Issue 8: push subscriptions accept only allowlisted HTTPS services and ski
         'https://push.services.mozilla.com/wpush/v2/token123',
         'https://evilpush.services.mozilla.com/wpush/v2/token123',
         'https://notify.windows.com/w/?token=abc',
-        'https://sub.web.push.apple.com/token123'
+        'https://sub.web.push.apple.com/token123',
+        'https://evil.com%2ea.notify.windows.com/w/?token=abc',
+        'https://\fcm.googleapis.com/fcm/send/token123',
+        'https://x.evil.com%2ea.push.services.mozilla.com/wpush/v2/token123'
     ];
     for (const endpoint of invalidEndpoints) {
         if (typeof isValidPushEndpoint === 'function') {
@@ -1454,4 +1457,55 @@ test('Issue 8: push subscriptions accept only allowlisted HTTPS services and ski
         AuditEvent.create = originals.auditCreate;
         webPush.sendNotification = originals.sendNotification;
     }
+});
+
+test('Push endpoint validator never accepts a URL whose host differs under the legacy url.parse() used by web-push', () => {
+    const nodeUrl = require('node:url');
+    const label = '[a-z0-9](?:[a-z0-9-]*[a-z0-9])?';
+    const allowedHost = new RegExp(
+        '^(?:fcm\\.googleapis\\.com|jmt17\\.google\\.com|web\\.push\\.apple\\.com'
+        + `|(?:${label}\\.)+push\\.services\\.mozilla\\.com|(?:${label}\\.)+notify\\.windows\\.com)$`
+    );
+
+    // Real endpoint shapes must keep working and must resolve to the same allowlisted host in both parsers.
+    const realEndpoints = [
+        'https://fcm.googleapis.com/fcm/send/token123',
+        'https://jmt17.google.com/fcm/send/token123',
+        'https://updates.push.services.mozilla.com/wpush/v2/token123',
+        'https://wns2-bl2p.notify.windows.com/w/?token=abc',
+        'https://web.push.apple.com/QToken123'
+    ];
+    for (const endpoint of realEndpoints) {
+        assert.equal(isValidPushEndpoint(endpoint), true, `Must allow ${endpoint}`);
+        const legacyHost = String(nodeUrl.parse(endpoint).hostname || '').toLowerCase();
+        assert.equal(legacyHost, new URL(endpoint).hostname.toLowerCase());
+        assert.match(legacyHost, allowedHost);
+    }
+
+    // Deterministic fuzz (fixed seed, so a failure always reproduces): build URLs from risky fragments.
+    let seed = 0x9e3779b9;
+    const random = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const fragments = [
+        'fcm.googleapis.com', 'jmt17.google.com', 'web.push.apple.com', 'a.push.services.mozilla.com',
+        'a.notify.windows.com', '.evil.com', 'evil.com', '\\', '/', '//', '?', '#', '%5c', '%2f', '%2e', '%40',
+        ';', '"', '<', '>', '^', '`', '{', '|', '}', "'", '*', '!', '$', '&', '(', ')', '+', ',', '=', '~', '.',
+        '-', '_', '[', ']', '\u3002', '\uff0e', '\uff0f', '\u00ad', '\u200b', '\u2024', '@', ':', 'x', '\f'
+    ];
+    let accepted = 0;
+    for (let i = 0; i < 60000; i += 1) {
+        let candidate = 'https://';
+        for (let parts = 1 + Math.floor(random() * 6); parts > 0; parts -= 1) {
+            candidate += fragments[Math.floor(random() * fragments.length)];
+        }
+        if (!isValidPushEndpoint(candidate)) continue;
+        accepted += 1;
+        const legacyHost = String(nodeUrl.parse(candidate).hostname || '').toLowerCase();
+        assert.match(legacyHost, allowedHost, `web-push would connect to "${legacyHost}" for ${JSON.stringify(candidate)}`);
+    }
+    assert.ok(accepted > 100, `fuzz accepted only ${accepted} URLs, so it is not testing anything`);
 });

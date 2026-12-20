@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const net = require('net');
+const nodeUrl = require('node:url');
 
 const positiveInteger = (value, fallback) => {
     const parsed = Number.parseInt(value, 10);
@@ -43,8 +44,18 @@ const isValidPushEndpoint = (rawUrl) => {
     if (parsed.port !== '') return false;
     const authority = rawUrl.slice('https://'.length).split(/[/?#]/)[0];
     if (!authority || authority.includes('@') || authority.includes(':')) return false;
+    // Plain hostname characters only: rejects %-escapes, backslashes and non-ASCII in the host.
+    if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(authority)) return false;
     const hostname = parsed.hostname.toLowerCase();
     if (!hostname || hostname.endsWith('.') || net.isIP(hostname) !== 0) return false;
+    // web-push connects using legacy url.parse(). Both parsers must name the same host.
+    let legacyHostname = '';
+    try {
+        legacyHostname = String(nodeUrl.parse(rawUrl).hostname || '').toLowerCase();
+    } catch (_) {
+        return false;
+    }
+    if (legacyHostname !== hostname) return false;
     if (hostname === 'fcm.googleapis.com' || hostname === 'jmt17.google.com' || hostname === 'web.push.apple.com') return true;
     const subdomainLabel = '[a-z0-9](?:[a-z0-9-]*[a-z0-9])?';
     const mozillaRegex = new RegExp(`^${subdomainLabel}(?:\\.${subdomainLabel})*\\.push\\.services\\.mozilla\\.com$`);
