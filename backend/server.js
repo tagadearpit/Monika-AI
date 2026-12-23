@@ -79,6 +79,7 @@ const {
     parseUserAgent,
     getClientIp,
     getClientIpHash,
+    parseTrustProxyHops,
     escapeRegExp,
     sanitizeFileName,
     approximateBase64Bytes,
@@ -209,7 +210,15 @@ if (pushConfigured) {
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', 1);
+let trustProxyHops = 1;
+try {
+    trustProxyHops = parseTrustProxyHops(process.env.TRUST_PROXY_HOPS);
+} catch (error) {
+    console.error(`CRITICAL ERROR: ${error.message}`);
+    if (require.main === module) process.exit(1);
+    trustProxyHops = 1;
+}
+app.set('trust proxy', trustProxyHops);
 
 const log = (level, event, fields = {}) => {
     const payload = { level, event, ...fields };
@@ -218,6 +227,7 @@ const log = (level, event, fields = {}) => {
     else if (level === 'warn') console.warn(serialized);
     else console.log(serialized);
 };
+log('info', 'trust_proxy_configured', { trustProxyHops });
 
 app.use((req, res, next) => {
     const incomingRequestId = req.get('x-request-id');

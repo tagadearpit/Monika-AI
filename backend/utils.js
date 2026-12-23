@@ -199,6 +199,23 @@ const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
 const withoutKeys = (doc, keys) => Object.fromEntries(Object.entries(doc || {}).filter(([key]) => !keys.includes(key)));
 
+const parseTrustProxyHops = (rawValue) => {
+    if (rawValue === undefined || rawValue === null) return 1;
+    if (typeof rawValue !== 'string') {
+        throw new Error('TRUST_PROXY_HOPS must be a whole number from 0 to 10.');
+    }
+    const trimmed = rawValue.trim();
+    if (trimmed === '') return 1;
+    if (!/^[0-9]+$/.test(trimmed)) {
+        throw new Error('TRUST_PROXY_HOPS must be a whole number from 0 to 10.');
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 10) {
+        throw new Error('TRUST_PROXY_HOPS must be a whole number from 0 to 10.');
+    }
+    return parsed;
+};
+
 module.exports = {
     positiveInteger,
     normalizeEmail,
@@ -221,5 +238,6 @@ module.exports = {
     dateKeyForTimeZone,
     estimateTokens,
     clamp,
-    withoutKeys
+    withoutKeys,
+    parseTrustProxyHops
 };
