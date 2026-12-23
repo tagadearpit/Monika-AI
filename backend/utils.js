@@ -216,6 +216,43 @@ const parseTrustProxyHops = (rawValue) => {
     return parsed;
 };
 
+const INTERNAL_IP_BLOCKLIST = new net.BlockList();
+INTERNAL_IP_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
+INTERNAL_IP_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
+INTERNAL_IP_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
+INTERNAL_IP_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
+INTERNAL_IP_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
+INTERNAL_IP_BLOCKLIST.addAddress('::1', 'ipv6');
+INTERNAL_IP_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
+INTERNAL_IP_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');
+
+const isInternalAddress = (ip) => {
+    if (typeof ip !== 'string') return false;
+    const trimmed = ip.trim();
+    if (!trimmed) return false;
+    const family = net.isIP(trimmed);
+    if (family === 0) return false;
+    return INTERNAL_IP_BLOCKLIST.check(trimmed, family === 4 ? 'ipv4' : 'ipv6');
+};
+
+const describeProxyChain = (socketAddress, forwardedForHeader) => {
+    const rawHeader = Array.isArray(forwardedForHeader)
+        ? forwardedForHeader.join(',')
+        : (typeof forwardedForHeader === 'string' ? forwardedForHeader : '');
+    const forwardedFor = rawHeader
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+    const socketIp = typeof socketAddress === 'string' ? socketAddress : '';
+    const chain = [socketIp, ...[...forwardedFor].reverse()];
+    const candidates = chain.map((ip, hops) => ({
+        hops,
+        ip,
+        internal: isInternalAddress(ip)
+    }));
+    return { forwardedFor, candidates };
+};
+
 module.exports = {
     positiveInteger,
     normalizeEmail,
@@ -239,5 +276,7 @@ module.exports = {
     estimateTokens,
     clamp,
     withoutKeys,
-    parseTrustProxyHops
+    parseTrustProxyHops,
+    isInternalAddress,
+    describeProxyChain
 };

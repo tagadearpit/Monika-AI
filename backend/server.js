@@ -80,6 +80,7 @@ const {
     getClientIp,
     getClientIpHash,
     parseTrustProxyHops,
+    describeProxyChain,
     escapeRegExp,
     sanitizeFileName,
     approximateBase64Bytes,
@@ -2942,6 +2943,22 @@ app.post('/api/admin/logout', verifyTrustedOrigin, adminLimiter, (req, res) => {
 });
 
 app.get('/api/admin/session', adminLimiter, requireAdminSession, (req, res) => res.json({ success: true }));
+
+app.get('/api/admin/diagnostics/client-ip', adminLimiter, requireAdminSession, (req, res) => {
+    const { forwardedFor, candidates } = describeProxyChain(
+        req.socket?.remoteAddress,
+        req.headers['x-forwarded-for']
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+        trustProxyHops,
+        ipSeenByApp: req.ip,
+        socketAddress: req.socket?.remoteAddress || '',
+        forwardedFor,
+        candidates,
+        help: "Find your own public IP in 'candidates'. The 'hops' number next to it is the value for TRUST_PROXY_HOPS. Never use a higher number."
+    });
+});
 
 app.get('/api/admin/overview', adminLimiter, requireAdminSession, async (req, res) => {
     const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
