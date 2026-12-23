@@ -58,6 +58,15 @@ The server must not log:
 
 IP addresses are not stored directly for sessions. A keyed hash is used for security correlation.
 
+## Trusted proxy configuration (`TRUST_PROXY_HOPS`)
+
+IP-based rate limiting and admin login lockout rely on Express resolving `req.ip` from `TRUST_PROXY_HOPS` (default `1`, whole numbers `0` to `10`; `0` is for local development with no proxy):
+
+- **Too low:** multiple visitors appear to share a proxy address and consume the same rate-limit bucket.
+- **Too high:** visitors can supply leading `X-Forwarded-For` entries to fake their IP address and evade IP-based limits.
+- **How to choose:** sign in to the admin console, open `/api/admin/diagnostics/client-ip`, locate your own public IP in `candidates`, and set `TRUST_PROXY_HOPS` to the `hops` number shown next to it. Never use a higher number.
+- Re-check this value after any hosting, CDN, or reverse-proxy change.
+
 ## Remaining hardening work
 
 The current UI still requires inline script/style compatibility for some third-party widgets. `unsafe-eval` is removed, but removing all inline allowances requires a nonce/hash migration and frontend refactor.
