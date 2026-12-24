@@ -235,13 +235,21 @@ const isInternalAddress = (ip) => {
     return INTERNAL_IP_BLOCKLIST.check(trimmed, family === 4 ? 'ipv4' : 'ipv6');
 };
 
+const trimAsciiSpaces = (value) => {
+    let start = 0;
+    let end = value.length;
+    while (start < end && value.charCodeAt(start) === 0x20) start += 1;
+    while (end > start && value.charCodeAt(end - 1) === 0x20) end -= 1;
+    return value.slice(start, end);
+};
+
 const describeProxyChain = (socketAddress, forwardedForHeader) => {
     const rawHeader = Array.isArray(forwardedForHeader)
         ? forwardedForHeader.join(',')
         : (typeof forwardedForHeader === 'string' ? forwardedForHeader : '');
     const forwardedFor = rawHeader
         .split(',')
-        .map((entry) => entry.replace(/^ +| +$/g, ''))
+        .map(trimAsciiSpaces)
         .filter((entry) => entry.length > 0);
     const socketIp = typeof socketAddress === 'string' ? socketAddress : '';
     const chain = [socketIp, ...[...forwardedFor].reverse()];
