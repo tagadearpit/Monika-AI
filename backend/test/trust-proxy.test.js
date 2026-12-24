@@ -270,4 +270,5 @@ test('server exits with code 1 when TRUST_PROXY_HOPS is invalid', () => {
 
     assert.equal(result.status, 1, `Expected exit code 1, got ${result.status}; stdout=${result.stdout}; stderr=${result.stderr}`);
     assert.match(result.stderr, /TRUST_PROXY_HOPS/);
+    assert.doesNotMatch(result.stdout, /trust_proxy_configured/);
 });

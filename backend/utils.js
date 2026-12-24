@@ -241,7 +241,7 @@ const describeProxyChain = (socketAddress, forwardedForHeader) => {
         : (typeof forwardedForHeader === 'string' ? forwardedForHeader : '');
     const forwardedFor = rawHeader
         .split(',')
-        .map((entry) => entry.trim())
+        .map((entry) => entry.replace(/^ +| +$/g, ''))
         .filter((entry) => entry.length > 0);
     const socketIp = typeof socketAddress === 'string' ? socketAddress : '';
     const chain = [socketIp, ...[...forwardedFor].reverse()];
