@@ -79,6 +79,8 @@ const {
     parseUserAgent,
     getClientIp,
     getClientIpHash,
+    parseTrustProxyHops,
+    describeProxyChain,
     escapeRegExp,
     sanitizeFileName,
     approximateBase64Bytes,
@@ -209,7 +211,15 @@ if (pushConfigured) {
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', 1);
+let trustProxyHops = 1;
+try {
+    trustProxyHops = parseTrustProxyHops(process.env.TRUST_PROXY_HOPS);
+} catch (error) {
+    console.error(`CRITICAL ERROR: ${error.message}`);
+    if (require.main === module) process.exit(1);
+    trustProxyHops = 1;
+}
+app.set('trust proxy', trustProxyHops);
 
 const log = (level, event, fields = {}) => {
     const payload = { level, event, ...fields };
@@ -218,6 +228,7 @@ const log = (level, event, fields = {}) => {
     else if (level === 'warn') console.warn(serialized);
     else console.log(serialized);
 };
+log('info', 'trust_proxy_configured', { trustProxyHops });
 
 app.use((req, res, next) => {
     const incomingRequestId = req.get('x-request-id');
@@ -2932,6 +2943,22 @@ app.post('/api/admin/logout', verifyTrustedOrigin, adminLimiter, (req, res) => {
 });
 
 app.get('/api/admin/session', adminLimiter, requireAdminSession, (req, res) => res.json({ success: true }));
+
+app.get('/api/admin/diagnostics/client-ip', adminLimiter, requireAdminSession, (req, res) => {
+    const { forwardedFor, candidates } = describeProxyChain(
+        req.socket?.remoteAddress,
+        req.headers['x-forwarded-for']
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+        trustProxyHops,
+        ipSeenByApp: req.ip,
+        socketAddress: req.socket?.remoteAddress || '',
+        forwardedFor,
+        candidates,
+        help: "Find your own public IP in 'candidates'. The 'hops' number next to it is the value for TRUST_PROXY_HOPS. Never use a higher number."
+    });
+});
 
 app.get('/api/admin/overview', adminLimiter, requireAdminSession, async (req, res) => {
     const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);

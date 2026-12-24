@@ -240,6 +240,22 @@ MAX_DAILY_TTS=300
 
 ---
 
+## 🌐 Reverse proxy configuration (`TRUST_PROXY_HOPS`)
+
+```env
+TRUST_PROXY_HOPS=1
+```
+
+`TRUST_PROXY_HOPS` controls how many proxy hops Express trusts when determining the client IP (`req.ip`) from `X-Forwarded-For` for IP-based rate limits and admin login lockout:
+
+- Default is `1`. Allowed values are whole numbers from `0` to `10` (`0` = no proxy, for local development only).
+- **Too low:** Express sees a proxy address instead of the visitor, so multiple visitors share one rate-limit bucket.
+- **Too high:** Express trusts client-supplied `X-Forwarded-For` entries, allowing visitors to fake their IP and bypass IP-based limits.
+- **How to choose:** sign in to the admin console, open `/api/admin/diagnostics/client-ip`, find your own public IP in `candidates`, and set `TRUST_PROXY_HOPS` to the `hops` number next to it. Never set it higher than that number.
+- Re-check this value after any hosting, CDN, or proxy change.
+
+---
+
 ## 📧 Email OTP configuration
 
 ```env
